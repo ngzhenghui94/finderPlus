@@ -61,6 +61,10 @@ import UniformTypeIdentifiers
                 self?.panes.forEach { $0.load(refresh: true); if !$0.query.isEmpty { $0.runSearch() } }
             }
         })
+        // A rename above an open folder fires no event on the folder itself; coming back to the app is when it shows.
+        observations.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.panes.forEach { if !FileManager.default.fileExists(atPath: $0.url.path) { $0.load(refresh: true) } } }
+        })
         observations.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -77,7 +81,18 @@ import UniformTypeIdentifiers
         })
     }
     func attach() {
-        for pane in panes { pane.changed = { [weak self] in self?.persist() }; pane.load() }
+        for pane in panes { adopt(pane) }
+    }
+    private func adopt(_ pane: BrowserPane) {
+        pane.changed = { [weak self] in self?.persist() }
+        pane.moved = { [weak self] old, new in self?.folderMoved(old, new) }
+        pane.load()
+    }
+    /// A pane followed its folder to a new path: bring the favorites and other tabs under the same rename along.
+    private func folderMoved(_ old: URL, _ new: URL) {
+        for i in favorites.indices { if let url = BrowserPane.relocated(favorites[i].url, from: old, to: new) { favorites[i].url = url } }
+        for pane in panes { for i in pane.tabs.indices { if let url = BrowserPane.relocated(pane.tabs[i].url, from: old, to: new) { pane.tabs[i].url = url } } }
+        saveSidebar()
     }
     var snapshot: WorkspaceSnapshot { WorkspaceSnapshot(layout: layout, panes: panes.map(\.snapshot), active: activeID) }
     static func decode<T: Decodable>(_ key: String) -> T? { UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
@@ -96,7 +111,7 @@ import UniformTypeIdentifiers
         let pane = moveTab ? BrowserPane(snapshot: PaneSnapshot(id: UUID(), tabs: [tab], activeTab: tab.id)) : BrowserPane(url: active.url)
         if !moveTab { pane.mode = active.mode }
         if moveTab && active.tabs.count > 1 { active.closeTab(active.activeTab) }
-        pane.changed = { [weak self] in self?.persist() }; pane.load()
+        adopt(pane)
         layout = layout.splitting(activeID, with: pane.id, vertical: vertical, before: before)
         panes.append(pane); activeID = pane.id; zoomed = false; persist()
     }

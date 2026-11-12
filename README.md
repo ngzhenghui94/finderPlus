@@ -19,6 +19,8 @@ Requires the Xcode command-line tools and Swift 6. No third-party packages or AP
 - Group By Kind, Date Modified, Size or Tags (View menu or the toolbar's group button); Finder tag colours and a Tags column.
 - Independent pane tabs, native window tabs, recursive horizontal/vertical splits (up to 16 panes), pane zoom, layout presets and saved multi-window workspaces.
 - Back/forward history (mouse side buttons and trackpad swipes act on the pane under the pointer), breadcrumbs, Go to Folder, fuzzy Quick Open, command palette, type-to-select, hidden files, sorting and current-folder filtering.
+- An open folder that is renamed or moved (or has a parent renamed) is followed to its new path, along with favorites and tabs under it; a folder that no longer exists falls back to its nearest existing parent. FinderPlus's own `.FinderPlus-…` undo storage is never listed.
+- Folders dropped on the Dock icon or sent with **Open With → FinderPlus** open in the front pane.
 - Favorites and sidebar groups, saved searches, mounted volumes, network locations, Finder/AirDrop handoffs, and a Shelf for gathering file references across folders.
 - Finder, Explorer and Total Commander keyboard profiles; editable shortcuts with validated import/export.
 - Create folders with the visible **New Folder** toolbar control, **Create New Folder…** in an empty folder, **File → New Folder…**, or the folder context menu. The dialog identifies the destination and uses an explicit **Create** action.

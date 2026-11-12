@@ -186,6 +186,9 @@ struct SavedSearch: Identifiable, Codable {
     private var searchTimer: Timer?
     private var searchObservation: AnyCancellable?
     var changed: (() -> Void)?
+    /// Called with the old and new location after the open folder was found renamed or moved.
+    var moved: ((URL, URL) -> Void)?
+    private var watchedFolder: URL?
     var url: URL { tabs.first(where: { $0.id == activeTab })?.url ?? FileManager.default.homeDirectoryForCurrentUser }
     var mode: BrowserMode {
         get { tabs.first(where: { $0.id == activeTab })?.mode ?? .list }
@@ -292,6 +295,8 @@ struct SavedSearch: Identifiable, Codable {
     /// instead of failing the whole folder (Downloads does this whenever a download finishes).
     nonisolated static func listing(_ folder: URL, hidden: Bool) throws -> [FileEntry] {
         try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: FileEntry.resourceKeys, options: hidden ? [] : [.skipsHiddenFiles])
+            // FinderPlus's own undo storage is not the user's content, even with hidden files shown.
+            .filter { !($0.lastPathComponent.hasPrefix(".FinderPlus-") && UUID(uuidString: String($0.lastPathComponent.dropFirst(12))) != nil) }
             .compactMap { try Task.checkCancellation(); return try? FileEntry(url: $0) }
     }
     func sorted(_ values: [FileEntry]) -> [FileEntry] {
@@ -340,6 +345,7 @@ struct SavedSearch: Identifiable, Codable {
     func selectTab(_ id: UUID) { activeTab = id; query = ""; savedSearchRoots = nil; filter = ""; selection = []; search.cancel(); load(); changed?() }
     /// `refresh`: the same folder changed on disk, so keep the open columns and relist them instead of starting over.
     func load(refresh: Bool = false) {
+        followMovedFolder()
         generation = UUID(); let token = generation, folder = url, hidden = AppPreferences.shared.showHidden
         if entries.first?.url.deletingLastPathComponent().standardizedFileURL != folder.standardizedFileURL { entries = []; selectionAnchor = nil }
         let open = refresh && columnFolders.first == folder ? columnFolders : [folder]
@@ -376,8 +382,36 @@ struct SavedSearch: Identifiable, Codable {
             watch(folder)
         }
     }
+    /// The open folder is gone. If it, or one above it, was renamed or moved, its descriptor still names it, so follow
+    /// it there; otherwise (deleted, or a restored session) show the nearest folder that still exists, as Finder does.
+    private func followMovedFolder() {
+        let fm = FileManager.default, old = url
+        guard !fm.fileExists(atPath: old.path), let index = tabs.firstIndex(where: { $0.id == activeTab }) else { return }
+        func isFolder(_ url: URL) -> Bool { var directory: ObjCBool = false; return fm.fileExists(atPath: url.path, isDirectory: &directory) && directory.boolValue }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        if let watcher, watchedFolder == old, fcntl(Int32(watcher.handle), F_GETPATH, &buffer) == 0,
+           case let new = URL(fileURLWithPath: String(cString: buffer), isDirectory: true).standardizedFileURL, new.path != old.path, isFolder(new) {
+            tabs[index].url = new; moved?(old, new)
+        } else {
+            var parent = old.deletingLastPathComponent()
+            while parent.path != "/", !isFolder(parent) { parent = parent.deletingLastPathComponent() }
+            tabs[index].url = parent.standardizedFileURL
+        }
+        selection = []; changed?()
+    }
+    /// Where `url` went when `old` became `new`: the part of the path above their shared tail is what was renamed.
+    /// Nil unless `url` is gone and its counterpart is a folder, so paths that merely look alike stay untouched.
+    nonisolated static func relocated(_ url: URL, from old: URL, to new: URL) -> URL? {
+        var from = old.standardizedFileURL.pathComponents, to = new.standardizedFileURL.pathComponents
+        while from.count > 1, to.count > 1, from.last == to.last { from.removeLast(); to.removeLast() }
+        let parts = url.standardizedFileURL.pathComponents
+        guard parts.starts(with: from), !FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let target = NSURL.fileURL(withPathComponents: to + parts.dropFirst(from.count))!.standardizedFileURL
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: target.path, isDirectory: &directory) && directory.boolValue ? target : nil
+    }
     private func watch(_ folder: URL) {
-        watcher?.cancel(); watcher = nil
+        watcher?.cancel(); watcher = nil; watchedFolder = nil
         let fd = open(folder.path, O_EVTONLY)
         guard fd >= 0 else { return }
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .delete, .rename, .attrib], queue: .main)
@@ -386,7 +420,7 @@ struct SavedSearch: Identifiable, Codable {
             self?.reloadTimer?.invalidate()
             self?.reloadTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in Task { @MainActor in self?.load(refresh: true) } }
         }
-        source.setCancelHandler { close(fd) }; watcher = source; source.resume()
+        source.setCancelHandler { close(fd) }; watcher = source; watchedFolder = folder; source.resume()
     }
     func runSearch() {
         searchTimer?.invalidate()

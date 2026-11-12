@@ -49,6 +49,25 @@ import Foundation
         try fm.removeItem(at: root.appendingPathComponent("a/y.txt"))
         pane.load(refresh: true); try await wait("refresh drops a deleted selection") { !pane.loading && pane.selection.isEmpty && pane.columnEntries.count == 2 && pane.columnEntries[1].count == 3 }
         pane.load(); try await wait("reload") { !pane.loading }
+        // Renaming a folder above the open one: the pane follows it, and a favorite under it is found again.
+        let renamed = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-renamed")
+        defer { try? fm.removeItem(at: renamed) }
+        _ = pane.navigate(root.appendingPathComponent("a")); try await wait("open subfolder") { !pane.loading }
+        try fm.createDirectory(at: root.appendingPathComponent("a/.FinderPlus-\(UUID().uuidString)"), withIntermediateDirectories: false)
+        try fm.moveItem(at: root, to: renamed)
+        pane.load(refresh: true)
+        try await wait("pane follows a renamed parent folder") { !pane.loading && pane.error.isEmpty && pane.url.path.hasSuffix(renamed.lastPathComponent + "/a") && pane.entries.count == 3 }
+        guard BrowserPane.relocated(root.appendingPathComponent("b"), from: root.appendingPathComponent("a"), to: pane.url)?.path.hasSuffix(renamed.lastPathComponent + "/b") == true,
+              BrowserPane.relocated(fm.temporaryDirectory, from: root.appendingPathComponent("a"), to: pane.url) == nil else {
+            throw OperationFailure.message("Columns check failed: favorites follow a renamed folder")
+        }
+        try fm.moveItem(at: renamed, to: root); pane.load(refresh: true)
+        try await wait("pane follows the folder back") { !pane.loading && pane.url.path.hasSuffix(root.lastPathComponent + "/a") }
+        try fm.removeItem(at: root.appendingPathComponent("a")); pane.load(refresh: true)
+        try await wait("a deleted folder falls back to its parent") { !pane.loading && pane.error.isEmpty && pane.url.lastPathComponent == root.lastPathComponent }
+        try fm.createDirectory(at: root.appendingPathComponent("a/inner"), withIntermediateDirectories: true)
+        for name in ["a/x.txt", "a/z.txt"] { try Data().write(to: root.appendingPathComponent(name)) }
+        _ = pane.navigate(root); try await wait("back to root") { !pane.loading }
         pane.selection = []
         _ = pane.moveInColumns(125); _ = pane.moveInColumns(124) // → immediately, before the folder's column has loaded
         try await wait("→ before the column loads still lands inside it") { selected("a/inner") }

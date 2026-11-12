@@ -32,6 +32,7 @@ import Combine
     var subscriptions: Set<AnyCancellable> = []
     weak var lastBrowser: Workspace?
     var restoringWindows = false
+    private var pendingOpen: [URL] = []
     var typedName = ""
     var lastTyped = Date.distantPast
     var active: Workspace? { workspaces.first { $0.window === NSApp.mainWindow } ?? (workspaces.contains(where: { $0 === lastBrowser }) ? lastBrowser : workspaces.last) }
@@ -59,6 +60,7 @@ import Combine
         buildMenus()
         NearbyShareService.shared.update(enabled: AppPreferences.shared.nearbyEnabled)
         restoreWindows(Workspace.decode("sessions") ?? [])
+        show(pendingOpen); pendingOpen = []
         FileOperations.shared.$jobs.map(\.count).removeDuplicates().dropFirst().sink { [weak self] count in
             if count > 0 { DispatchQueue.main.async { self?.showOperations() } }
         }.store(in: &subscriptions)
@@ -69,6 +71,15 @@ import Combine
             guard let self else { return event }
             return self.handle(event)
         }
+    }
+    /// Folders dropped on the Dock icon or sent with "Open With": show them (for a file, its folder) in the front pane.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if workspaces.isEmpty { pendingOpen += urls } else { show(urls) } // at launch this arrives before the windows exist
+    }
+    private func show(_ urls: [URL]) {
+        guard let url = urls.last(where: \.isFileURL), let pane = active?.active else { return }
+        pane.navigate(url.hasDirectoryPath ? url : url.deletingLastPathComponent())
+        active?.window?.makeKeyAndOrderFront(nil)
     }
     func newWindow(snapshot: WorkspaceSnapshot? = nil, tabbed: Bool = false) {
         let workspace = Workspace(snapshot: snapshot)
