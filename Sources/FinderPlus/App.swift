@@ -62,10 +62,10 @@ import Combine
         restoreWindows(Workspace.decode("sessions") ?? [])
         show(pendingOpen); pendingOpen = []
         FileOperations.shared.$jobs.map(\.count).removeDuplicates().dropFirst().sink { [weak self] count in
-            if count > 0 { DispatchQueue.main.async { self?.showOperations() } }
+            if count > 0 { DispatchQueue.main.async { self?.showOperations(focus: false) } }
         }.store(in: &subscriptions)
         FileOperations.shared.$recoveryItems.sink { [weak self] items in
-            if !items.isEmpty { DispatchQueue.main.async { self?.showOperations() } }
+            if !items.isEmpty { DispatchQueue.main.async { self?.showOperations(focus: false) } }
         }.store(in: &subscriptions)
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseUp, .swipe]) { [weak self] event in
             guard let self else { return event }
@@ -96,14 +96,18 @@ import Combine
         workspaces.append(workspace); windows.append(window)
         window.center(); window.makeKeyAndOrderFront(nil); workspace.persist()
     }
-    func show(title: String, view: AnyView, size: NSSize) {
-        if ["FinderPlus Settings", "File Operations", "FinderPlus Help"].contains(title), let existing = windows.first(where: { $0.title == title }) { existing.makeKeyAndOrderFront(nil); return }
+    func show(title: String, view: AnyView, size: NSSize, focus: Bool = true) {
+        if ["FinderPlus Settings", "File Operations", "FinderPlus Help"].contains(title), let existing = windows.first(where: { $0.title == title }) {
+            if focus { existing.makeKeyAndOrderFront(nil) } else { existing.orderFront(nil) }
+            return
+        }
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
         window.title = title; window.contentView = NSHostingView(rootView: view); window.isReleasedWhenClosed = false; window.delegate = self
-        windows.append(window); window.center(); window.makeKeyAndOrderFront(nil)
+        windows.append(window); window.center()
+        if focus { window.makeKeyAndOrderFront(nil) } else { window.orderFront(nil) }
     }
     func showSettings() { show(title: "FinderPlus Settings", view: AnyView(SettingsView()), size: NSSize(width: 684, height: 494)) }
-    func showOperations() { show(title: "File Operations", view: AnyView(OperationsPanel()), size: NSSize(width: 680, height: 530)) }
+    func showOperations(focus: Bool = true) { show(title: "File Operations", view: AnyView(OperationsPanel()), size: NSSize(width: 680, height: 530), focus: focus) }
     func restoreWindows(_ states: [WorkspaceSnapshot]) {
         restoringWindows = true
         let old = workspaces.compactMap(\.window)

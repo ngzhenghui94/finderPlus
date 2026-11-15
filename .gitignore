@@ -2,5 +2,3 @@
 .swiftpm/
 dist/
 .DS_Store
-/out.txt
-/send.py

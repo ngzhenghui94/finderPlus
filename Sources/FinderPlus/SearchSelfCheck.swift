@@ -126,6 +126,27 @@ extension NaturalQuery {
         try requireSearch(parse("NOT   ext:txt", now: now).filters.first?.expression == "NOT   ext:txt", "exclusion chip retains NOT")
         try requireSearch(parse("ext:txt OR ext:pdf", now: now).filters.count == 1, "OR chip removes without dangling operators")
         try requireSearch(parse("name:\"a \\\"quoted\\\" name\"", now: now).filters.count == 1, "escaped quote tokenization")
+        for query in ["report rep", "rep rep", "name:\"😀 café\" rep rep", "ảnh   chụp màn hình rep", "(rep OR report) NOT rep", "name:report OR"] {
+            let plan = parse(query, now: now)
+            for filter in plan.filters {
+                let source = query as NSString
+                try requireSearch(source.substring(with: filter.sourceRange) == filter.expression, "chip range matches its exact source: \(query)")
+                let prefix = source.substring(to: filter.sourceRange.location)
+                let suffix = source.substring(from: NSMaxRange(filter.sourceRange))
+                try requireSearch(filter.replacing(in: query, with: "") == prefix + suffix, "removal touches only one source range: \(query)")
+                try requireSearch(filter.replacing(in: query, with: "name:new") == prefix + "name:new" + suffix, "editing touches only one source range: \(query)")
+                try requireSearch(filter.replacing(in: query + " changed", with: "") == nil, "stale chip cannot alter an edited query")
+            }
+        }
+        let substringPlan = parse("report rep", now: now)
+        try requireSearch(substringPlan.filters[1].replacing(in: "report rep", with: "") == "report ", "removing rep leaves report intact")
+        let duplicates = parse("rep rep", now: now)
+        try requireSearch(duplicates.filters[0].sourceRange == NSRange(location: 0, length: 3) &&
+                          duplicates.filters[1].sourceRange == NSRange(location: 4, length: 3), "duplicate chips have distinct ranges")
+        try requireSearch(duplicates.filters[1].replacing(in: "rep rep", with: "report") == "rep report", "only the chosen duplicate is edited")
+        let composed = "é rep", decomposed = "e\u{301} rep"
+        try requireSearch(parse(composed, now: now).filters[1].replacing(in: decomposed, with: "") == nil, "canonically equal Unicode edits invalidate old UTF-16 ranges")
+        try requireSearch(substringPlan.filters[1].replacing(in: "REPORT rep", with: "") == nil, "query edits outside the chip invalidate its plan")
 
         let capture = try file("capture.png")
         let captureFlag = try PropertyListSerialization.data(fromPropertyList: true, format: .binary, options: 0)
@@ -134,6 +155,11 @@ extension NaturalQuery {
         try manager.createDirectory(at: deep, withIntermediateDirectories: false)
         let needle = try file("needle.txt", directory: deep)
         for index in 0..<12 { try manager.createSymbolicLink(at: root.appendingPathComponent("link\(index)"), withDestinationURL: deep) }
+        let undoName = ".FinderPlus-00000000-0000-0000-0000-000000000001"
+        let undoFolder = root.appendingPathComponent(undoName, isDirectory: true)
+        try manager.createDirectory(at: undoFolder, withIntermediateDirectories: false)
+        _ = try file("undo-child.txt", directory: undoFolder)
+        _ = try file(".FinderPlus-not-undo")
         let index = LocalSearchIndex()
         func search(_ query: String, hidden: Bool = false, content: Bool = false, roots: [URL]? = nil) async throws -> SearchOutput {
             try await index.search(plan: parse(query, now: now), roots: roots ?? [root], includeHidden: hidden, contentEnabled: content, ocrEnabled: false)
@@ -174,6 +200,8 @@ extension NaturalQuery {
         try requireSearch(sourcePath.entries.isEmpty, "source site names do not match arbitrary URL paths")
         let hidden = try await search("", hidden: true)
         try requireSearch(hidden.entries.contains { $0.name == ".hidden.txt" }, "hidden option uses separate cache")
+        try requireSearch(!hidden.entries.contains { $0.name == undoName || $0.name == "undo-child.txt" }, "hidden search excludes only reserved undo storage and its descendants")
+        try requireSearch(hidden.entries.contains { $0.name == ".FinderPlus-not-undo" }, "hidden search preserves similarly named user files")
         let otherRoot = try await search("name:outside-secret", roots: [outside])
         try requireSearch(otherRoot.entries.count == 1, "explicitly approved second scope")
         let missing = try await search("", roots: [base.appendingPathComponent("Missing")])

@@ -8,10 +8,9 @@ Requires the Xcode command-line tools and Swift 6. No third-party packages or AP
 
 ```sh
 ./build.sh
-./dist/FinderPlus.app/Contents/MacOS/FinderPlus --self-check
 ```
 
-`./build.sh` produces an ad-hoc-signed local build; macOS asks again for folder access after each ad-hoc rebuild. `dist/FinderPlus.zip` is a Developer ID–signed, notarized and stapled release build. A rebuilt app must be signed and notarized again before you distribute it.
+`./build.sh` builds, signs, verifies the signature, and runs `--self-check`; any failed check fails the build. It produces an ad-hoc-signed local build, so macOS asks again for folder access after each ad-hoc rebuild. `dist/FinderPlus.zip` is a Developer ID–signed, notarized and stapled release build. A rebuilt app must be signed and notarized again before you distribute it.
 
 ## Browsing
 
@@ -24,6 +23,7 @@ Requires the Xcode command-line tools and Swift 6. No third-party packages or AP
 - Favorites and sidebar groups, saved searches, mounted volumes, network locations, Finder/AirDrop handoffs, and a Shelf for gathering file references across folders.
 - Finder, Explorer and Total Commander keyboard profiles; editable shortcuts with validated import/export.
 - Create folders with the visible **New Folder** toolbar control, **Create New Folder…** in an empty folder, **File → New Folder…**, or the folder context menu. The dialog identifies the destination and uses an explicit **Create** action.
+- Batch numbering follows the displayed sort/group order, with path order only for selected items outside that listing. Gallery thumbnails are loaded lazily; column sorting and disk information are cached rather than recomputed on each selection.
 
 Common default shortcuts:
 
@@ -51,7 +51,7 @@ Custom shortcuts support a literal plus key, such as `cmd++`, including JSON imp
 
 ## Local, inspectable search
 
-Search the current folder and its descendants, or switch to explicitly approved roots. Add approved roots in **Settings → Search & Privacy**. The parser runs on-device; no prompts, file names or file contents are sent to an AI service. Query chips show the interpreted constraints and can be edited or removed.
+Search the current folder and its descendants, or switch to explicitly approved roots. Add approved roots in **Settings → Search & Privacy**. The parser runs on-device; no prompts, file names or file contents are sent to an AI service. Query chips show the interpreted constraints; editing or removing a chip changes only its own occurrence in the query.
 
 Examples:
 
@@ -82,7 +82,13 @@ The Operations window exposes whole-job progress with bytes copied, speed and ti
 
 Copy verification includes user extended attributes. macOS's system-owned `com.apple.provenance` and `com.apple.macl` are excluded from fingerprints because macOS assigns them to new files and to items moved into the Trash; FinderPlus does not remove or rewrite that security metadata.
 
+Automatic Operations-window updates leave keyboard focus in the browser. An Undo refused before any file move leaves the files untouched and retires that action from Undo history; partially completed Undo still requires recovery.
+
 Undo can retain hidden `.FinderPlus-…` staging/backup folders beside affected files (replaced items, and originals of moves from disks without a Trash, such as network shares). Do not manually remove or move that storage. Moving a folder containing active retained storage is refused. Moves within one disk are renames. Moves between disks put the verified original in the Trash: empty the Trash to reclaim the space; Undo and Put Back restore it while it is there. **File Operations → Clear File Operation History…** explicitly reviews and trashes owned retained storage, then removes the corresponding undo history; it never empties system Trash. Keep an independent backup: the journal is not a backup service, and external changes can prevent recovery.
+
+Empty staging folders are removed after an action, including owned empty folders left by earlier builds. Undo recreates staging when needed; nonempty backups remain protected. Completed records without retained data are eligible for the existing 500-record history limit. Copy verification compares the source after copying with the staged copy, avoiding an extra full read before copying.
+
+Keep this build or a newer one when using its Undo history: older builds cannot recreate staging folders released by this version.
 
 Folder comparison hashes file contents recursively. Synchronization copies only reviewed selections, replacing reviewed destination files (Undo restores them); it does not propagate deletions. Symlinks, type conflicts, equal-date content conflicts and changes since review require manual resolution. Case-only renames and cyclic batch renames are refused instead of risking data loss. Put Back applies to Trash actions tracked by FinderPlus, not arbitrary untracked Finder Trash entries.
 
@@ -96,6 +102,8 @@ Nearby Share is off by default; turn it on in **Settings → General** on both M
 
 This build uses **Nearby Share protocol 2: update both Macs**. Older peers are not discovered. Incoming batches stay in hidden staging until every file arrives and the sender confirms completion. The sender checks source identity, size and modification time before and after reading; detected changes abort without publishing received files. Filename collision suffixes are shortened to fit without overwriting existing files. Interrupted or cancelled transfers remove their unpublished data; turning Nearby Share off cancels active transfer tasks as well as discovery. A lost final acknowledgement does not turn already-saved files into a receiver-side failure.
 
+Incoming sender names and the prompt's filename previews are limited to 64 characters without line breaks or control characters. **Decline and Turn Off** rejects the request and disables Nearby Share, cancelling pending transfers. Incoming connections are capped at eight, further connections are refused while a prompt is open, and invalid offers do not open error dialogs before acceptance.
+
 ## Cloud folders and privacy
 
 FinderPlus discovers iCloud Drive and local `~/Library/CloudStorage` providers. Your provider's own macOS application handles authentication and synchronization; FinderPlus stores no account credentials. iCloud uses public macOS download/eviction APIs. Other providers support explicit coordinated file downloads; provider-specific status, folder hydration, eviction and web actions may require **Show in Finder**. Search and previews do not intentionally hydrate online-only files. Moving or trashing cloud files warns that the change can synchronize to other devices.
@@ -105,6 +113,8 @@ The app follows macOS filesystem permissions. It does not grant itself Full Disk
 ## Checks and implementation boundaries
 
 `--self-check` uses disposable temporary fixtures for search parsing and real extraction, scope/cancellation/cache behavior, recursive pane/session invariants, SHA-256 comparison and stale-review rejection, batch rename validation, and file-operation conflict/undo/recovery paths. It does not operate on the user's real documents or empty Trash.
+
+The current regression checks cover empty-storage cleanup and legacy migration, fresh-storage Undo/Redo, refused versus partial Undo, history pruning, exact search-chip edits, selection ordering, column-cache invalidation, and bounded share names. The installed build was smoke-checked for chip removal/editing, name/date numbering previews, Gallery/Columns, copy and New Folder followed by parent rename, browser focus after automatic Operations updates, and a refused Undo followed by successful creation. A local share probe verified the eight-connection cap and **Decline and Turn Off**; no payload was sent and the listener was confirmed closed afterward.
 
 Verified on this Apple Silicon Mac running macOS 27: release build, code-signature verification and the full self-check passed. Native UI checks covered the three example natural-language queries, all four views, pane tabs, repeated Gallery split/collapse, native text editing, auxiliary-window closing, comparison of missing versus identical files, settings, and an actual file copy followed by Undo. Copied bytes and the final on-disk state were checked separately. All smoke fixtures were disposable.
 

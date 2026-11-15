@@ -411,6 +411,9 @@ final class FileOperations: ObservableObject {
         func require(_ condition: Bool, _ description: String) throws {
             guard condition else { throw OperationFailure.message("Operations self-check: " + description) }
         }
+        func storageNames(_ parent: URL) throws -> [String] {
+            try fm.contentsOfDirectory(atPath: parent.path).filter(isUndoStorageName).sorted()
+        }
         let attribute = Data("preserve user metadata".utf8)
         let attributeWritten = attribute.withUnsafeBytes { setxattr(file.path, "com.finderplus.fixture", $0.baseAddress, attribute.count, 0, 0) }
         try require(attributeWritten == 0, "create extended-attribute fixture")
@@ -420,10 +423,25 @@ final class FileOperations: ObservableObject {
         var copiedAttribute = Data(count: attribute.count)
         let attributeRead = copiedAttribute.withUnsafeMutableBytes { getxattr(copied.path, "com.finderplus.fixture", $0.baseAddress, attribute.count, 0, 0) }
         try require(attributeRead == attribute.count && copiedAttribute == attribute, "copy preserves user extended attributes")
+        try require(try storageNames(destination).isEmpty, "committed copy leaves no hidden staging directory")
+        let copyLedger = try JSONDecoder().decode(OperationJournal.self, from: Data(contentsOf: root.appendingPathComponent("journal/operations.json")))
+        let releasedCopyRoot = copyLedger.records[0].moves[0].from
+        try require(copyLedger.records[0].artifacts.isEmpty && (copyLedger.storage ?? []).isEmpty, "empty storage no longer pins copy history")
         try await run(.undo)
         try require(!fm.fileExists(atPath: copied.path), "undo removes installed copy")
+        let undoLedger = try JSONDecoder().decode(OperationJournal.self, from: Data(contentsOf: root.appendingPathComponent("journal/operations.json")))
+        try require(undoLedger.records[0].moves[0].from != releasedCopyRoot && undoLedger.storage?.count == 1,
+                    "undo allocates fresh registered storage instead of reusing a removed identity")
         try await run(.redo)
         try require(fm.fileExists(atPath: copied.path), "redo restores copy")
+        try require(try storageNames(destination).isEmpty, "redo releases its now-empty storage")
+        try await run(.rename([(destination, "renamed-destination")]))
+        try await run(.undo)
+        let parentMoveTarget = root.appendingPathComponent("parent-move-target")
+        try fm.createDirectory(at: parentMoveTarget, withIntermediateDirectories: false)
+        try await run(.transfer([destination], parentMoveTarget, true))
+        try await run(.undo)
+        try require(fm.fileExists(atPath: copied.path), "copy destination parent remains renameable and movable")
         try await run(.transfer([file], destination, false))
         try require(fm.fileExists(atPath: destination.appendingPathComponent("sample copy.txt").path), "keep both")
         try await run(.rename([(file, "renamed.txt")]))
@@ -434,6 +452,7 @@ final class FileOperations: ObservableObject {
         try await run(.folder(destination, "Created"))
         let created = destination.appendingPathComponent("Created")
         try require(try created.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true, "new folder is a real directory")
+        try require(try storageNames(destination).isEmpty, "new folder leaves no empty staging directory")
         for name in ["Created", "sample.txt", "", "../escaped", "nested/name"] {
             var rejected = false
             do { try await run(.folder(destination, name)) } catch { rejected = true }
@@ -475,7 +494,7 @@ final class FileOperations: ObservableObject {
         try require(!fm.fileExists(atPath: destination.appendingPathComponent("new").path), "sync parent undo")
         let moveDestination = root.appendingPathComponent("moved")
         try fm.createDirectory(at: moveDestination, withIntermediateDirectories: false)
-        func heldCopies() throws -> Int { try fm.contentsOfDirectory(atPath: source.path).filter { $0.hasPrefix(".FinderPlus-") }.count }
+        func heldCopies() throws -> Int { try storageNames(source).count }
         let heldBefore = try heldCopies()
         try await run(.transfer([file], moveDestination, true))
         try require(!fm.fileExists(atPath: file.path) && fm.fileExists(atPath: moveDestination.appendingPathComponent(file.lastPathComponent).path), "move removes source")
@@ -507,8 +526,14 @@ final class FileOperations: ObservableObject {
         try Data("old contents".utf8).write(to: old)
         try await engine.execute(.transfer([file], replacement, false), id: UUID(), title: "Replace fixture", control: OperationControl(), review: { _ in .replace }, progress: progress)
         try require(try Data(contentsOf: old) == Data(contentsOf: file), "replace installs copy")
+        try require(try storageNames(replacement).count == 1, "replacement keeps only its nonempty original storage")
         try await run(.undo)
         try require(try Data(contentsOf: old) == Data("old contents".utf8), "replace undo restores original destination")
+        try require(try storageNames(replacement).count == 1, "replacement undo retains the new item for redo")
+        try await run(.redo)
+        try require(try Data(contentsOf: old) == Data(contentsOf: file) && storageNames(replacement).count == 1,
+                    "replacement redo recreates empty storage and retains the original")
+        try await run(.undo)
         let mergeSource = root.appendingPathComponent("mergeSource")
         let mergeTarget = root.appendingPathComponent("mergeTarget")
         try fm.createDirectory(at: mergeSource, withIntermediateDirectories: false)
@@ -533,15 +558,18 @@ final class FileOperations: ObservableObject {
             try await engine.execute(.transfer([file], destination, false), id: UUID(), title: "Cancel fixture", control: cancelled, review: keep, progress: progress)
             throw OperationFailure.message("Operations self-check: cancelled transfer succeeded")
         } catch is CancellationError {}
+        let storageBeforeAlias = try storageNames(destination)
         try await run(.alias([file], destination))
         let alias = destination.appendingPathComponent("sample.txt alias")
         let bookmark = try URL.bookmarkData(withContentsOf: alias)
         var stale = false
         let resolved = try URL(resolvingBookmarkData: bookmark, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale)
         try require(resolved.resolvingSymlinksInPath() == file.resolvingSymlinksInPath(), "Finder alias target")
+        try require(try storageNames(destination) == storageBeforeAlias, "alias leaves no empty staging directory")
         try await run(.archive([file], destination))
         let archive = destination.appendingPathComponent("sample.txt.zip")
         try require(try Data(contentsOf: archive).prefix(2) == Data([0x50, 0x4b]), "ZIP output")
+        try require(try storageNames(destination) == storageBeforeAlias, "archive removes its generated inputs and empty staging directory")
         let journalURL = root.appendingPathComponent("journal/operations.json")
         var interrupted = try JSONDecoder().decode(OperationJournal.self, from: Data(contentsOf: journalURL))
         let last = interrupted.records.count - 1
@@ -563,10 +591,35 @@ final class FileOperations: ObservableObject {
         let editedContents = try Data(contentsOf: edited)
         try require(refused && editedContents == Data("user edit".utf8), "undo protects edited files")
         let failedStatus = await validationEngine.status()
-        guard let recovery = failedStatus.2.first else { throw OperationFailure.message("Operations self-check: missing failed Undo recovery") }
-        try await validationEngine.execute(.abandon(recovery.id), id: UUID(), title: "Keep edited fixture", control: OperationControl(), review: keep, progress: progress)
-        let keptStatus = await validationEngine.status()
-        try require(keptStatus.2.isEmpty, "explicitly retaining edited data clears recovery blocker")
+        try require(failedStatus.2.isEmpty && !failedStatus.0, "refused undo supersedes the unchanged transaction without a recovery blocker")
+        let refusedLedger = try JSONDecoder().decode(OperationJournal.self, from: Data(contentsOf: root.appendingPathComponent("validation-journal/operations.json")))
+        try require(refusedLedger.records[0].state == "superseded" && refusedLedger.records[0].error != nil,
+                    "refused undo retains its error in history")
+        try await validationEngine.execute(.folder(validationTarget, "following-operation"), id: UUID(), title: "After refused Undo", control: OperationControl(), review: keep, progress: progress)
+        // Undo the second rename, then refuse the first because its original path is occupied.
+        let partialParent = root.appendingPathComponent("partial-undo")
+        try fm.createDirectory(at: partialParent, withIntermediateDirectories: false)
+        let first = partialParent.appendingPathComponent("first"), second = partialParent.appendingPathComponent("second")
+        try Data("first".utf8).write(to: first)
+        try Data("second".utf8).write(to: second)
+        let partialEngine = OperationsEngine(directory: root.appendingPathComponent("partial-journal"))
+        let partialID = UUID()
+        try await partialEngine.execute(.rename([(first, "first-moved"), (second, "second-moved")]), id: partialID, title: "Partial Undo fixture", control: OperationControl(), review: keep, progress: progress)
+        try Data("occupied".utf8).write(to: first)
+        var partialRefused = false
+        do { try await partialEngine.execute(.undo, id: UUID(), title: "Partial Undo", control: OperationControl(), review: keep, progress: progress) }
+        catch { partialRefused = true }
+        let partialStatus = await partialEngine.status()
+        try require(partialRefused && partialStatus.2.map(\.id) == [partialID] && fm.fileExists(atPath: second.path),
+                    "partial undo retains recovery after moving an earlier step")
+        var blocked = false
+        do { try await partialEngine.execute(.folder(partialParent, "blocked"), id: UUID(), title: "Blocked fixture", control: OperationControl(), review: keep, progress: progress) }
+        catch { blocked = true }
+        try require(blocked && !fm.fileExists(atPath: partialParent.appendingPathComponent("blocked").path), "partial undo blocks unrelated operations")
+        try fm.removeItem(at: first)
+        try await partialEngine.execute(.recover(partialID), id: UUID(), title: "Recover partial Undo", control: OperationControl(), review: keep, progress: progress)
+        let recoveredStatus = await partialEngine.status()
+        try require(recoveredStatus.2.isEmpty && (try Data(contentsOf: first)) == Data("first".utf8), "partial undo remains recoverable")
         // Renames fingerprint metadata, not contents, yet Undo still refuses to move an edited file.
         let metadataEngine = OperationsEngine(directory: root.appendingPathComponent("metadata-journal"))
         let metadataFile = root.appendingPathComponent("metadata-before.txt")
@@ -581,10 +634,24 @@ final class FileOperations: ObservableObject {
         let selection = ["/a", "/a/b", "/ab", "/a b", "/a b/x", "/a"].map { URL(fileURLWithPath: $0) }
         try require(normalize(selection).map(\.path) == ["/a", "/ab", "/a b"], "selection drops duplicates and nested items")
         try require(ancestorPaths("/") == [] && ancestorPaths("/a/b") == ["/", "/a"] && ancestorPaths("a/b") == ["a"], "ancestor paths")
+        let storageName = ".FinderPlus-" + UUID().uuidString
+        try require(isUndoStorageName(storageName) && !isUndoStorageName(".FinderPlus-not-storage") &&
+                    !isUndoStorageName(storageName + "-extra") && !isUndoStorageName(".FinderPlus-trash-" + UUID().uuidString),
+                    "storage names require exactly a UUID suffix")
+        try require(pathIsWithin("/a", "/") && pathIsWithin("/", "/") && pathIsWithin("/a", "/a") &&
+                    pathIsWithin("/a/b", "/a") && !pathIsWithin("/ab", "/a") && !pathIsWithin("relative", "/"),
+                    "path containment handles roots, equality, and component boundaries")
         let history = (0..<(OperationsEngine.historyLimit + 3)).map { OperationRecord(id: UUID(), title: "\($0)", state: "committed") }
         var withStorage = history; withStorage[0].artifacts = ["/tmp/.FinderPlus-" + UUID().uuidString]
         let pruned = OperationsEngine.pruned(withStorage)
         try require(pruned.count == OperationsEngine.historyLimit + 1 && pruned.first?.id == withStorage[0].id && pruned.last?.id == withStorage.last?.id, "history pruning keeps storage records and the newest operations")
+        var releasedHistory = history
+        releasedHistory[0] = copyLedger.records[0]
+        releasedHistory[1].state = "undone"
+        try require(OperationsEngine.pruned(releasedHistory).count == OperationsEngine.historyLimit + 1 &&
+                    !OperationsEngine.pruned(releasedHistory).contains(where: { $0.id == copyLedger.records[0].id }),
+                    "real released copy records prune while undone records remain")
+        try await OperationsEngine(directory: root.appendingPathComponent("legacy-storage-journal")).selfCheckStorageCleanup(in: root)
         let staleSource = root.appendingPathComponent("stale-source")
         let staleTarget = root.appendingPathComponent("stale-target")
         try Data("before".utf8).write(to: staleSource)
@@ -679,6 +746,7 @@ final class FileOperations: ObservableObject {
         let cleanupJournal = root.appendingPathComponent("cleanup-journal")
         let cleanupEngine = OperationsEngine(directory: cleanupJournal)
         try await cleanupEngine.execute(.folder(cleanupParent, "visible"), id: UUID(), title: "Cleanup recovery fixture", control: OperationControl(), review: keep, progress: progress)
+        try await cleanupEngine.execute(.undo, id: UUID(), title: "Retain redo storage fixture", control: OperationControl(), review: keep, progress: progress)
         let cleanupJournalFile = cleanupJournal.appendingPathComponent("operations.json")
         var cleanupLedger = try JSONDecoder().decode(OperationJournal.self, from: Data(contentsOf: cleanupJournalFile))
         guard let cleanupRoot = cleanupLedger.storage?.first else { throw OperationFailure.message("Operations self-check: missing cleanup storage") }
@@ -693,7 +761,7 @@ final class FileOperations: ObservableObject {
         try await cleanupEngine.execute(.clearHistory(retryScope), id: UUID(), title: "Retry cleanup fixture", control: OperationControl(), review: keep, progress: progress)
         let clearedLedger = try JSONDecoder().decode(OperationJournal.self, from: Data(contentsOf: cleanupJournalFile))
         try require(clearedLedger.records.isEmpty && (clearedLedger.storage ?? []).isEmpty &&
-                    fm.fileExists(atPath: cleanupParent.appendingPathComponent("visible").path) &&
+                    !fm.fileExists(atPath: cleanupParent.appendingPathComponent("visible").path) &&
                     fm.fileExists(atPath: simulatedTrash.path), "cleanup recovery clears history without moving current files")
         // A crash leaves a step marked pending; recovery must find out on disk whether its move happened.
         for movedBeforeCrash in [true, false] {

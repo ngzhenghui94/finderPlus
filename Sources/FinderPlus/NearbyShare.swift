@@ -19,6 +19,15 @@ enum NearbyShare {
         return (try? OperationsEngine.validName(name)) == nil ? nil : name
     }
 
+    static func displayName(_ raw: String) -> String {
+        // Bound scalars too: one grapheme can contain thousands of combining marks.
+        let name = String(String.UnicodeScalarView(raw.unicodeScalars.lazy.filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+        }.prefix(64)))
+            .trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? "Unknown Mac" : name
+    }
+
     /// Trust boundary: the offer's safe names, or nil when it must be refused.
     static func validNames(_ offer: Offer) -> [String]? {
         let names = offer.files.compactMap { safeName($0.name) }
@@ -100,8 +109,9 @@ enum NearbyShare {
         defer { connection.cancel() }
         let length = try await connection.read(4).reduce(0) { $0 << 8 | Int($1) }
         guard length > 0, length <= chunk else { throw OperationFailure.message("Invalid share request.") }
-        let offer = try JSONDecoder().decode(Offer.self, from: await connection.read(length))
+        var offer = try JSONDecoder().decode(Offer.self, from: await connection.read(length))
         guard let names = validNames(offer) else { throw OperationFailure.message("Invalid share request.") }
+        offer.sender = displayName(offer.sender)
         let accepted = await withTaskCancellationHandler {
             await accept(offer)
         } onCancel: { connection.cancel() }
@@ -164,6 +174,12 @@ enum NearbyShare {
     }
 
     static func selfCheck() async throws {
+        guard displayName("Mac\r\nAccept\u{2028}\u{2029}\u{0085}\t\u{202e}Files") == "MacAcceptFiles",
+              displayName(String(repeating: "é", count: 100)) == String(repeating: "é", count: 64),
+              displayName("a" + String(repeating: "\u{301}", count: 10_000)).unicodeScalars.count == 64,
+              displayName("\n\t ") == "Unknown Mac" else {
+            throw OperationFailure.message("Nearby share display names must stay bounded and on one line.")
+        }
         guard safeName("a.pdf") == "a.pdf", safeName("x:y") == "x-y", ["", ".", "..", "../etc", "a/b", "/abs", "a\0b", String(repeating: "a", count: 256)].allSatisfy({ safeName($0) == nil }),
               safeName(String(repeating: "a", count: 255)) != nil,
               validNames(Offer(sender: "x", files: [])) == nil,
@@ -222,7 +238,12 @@ enum NearbyShare {
         let (received, sink) = AsyncThrowingStream<[URL], Error>.makeStream()
         listener.newConnectionHandler = { connection in
             connection.start(queue: .global())
-            Task { do { sink.yield(try await receive(connection, into: inbox) { _ in true }.1); sink.finish() } catch { sink.finish(throwing: error) } }
+            Task {
+                do {
+                    let result = try await receive(connection, into: inbox) { $0.sender == "checkSender" }
+                    sink.yield(result.1); sink.finish()
+                } catch { sink.finish(throwing: error) }
+            }
         }
         let port: NWEndpoint.Port = try await withCheckedThrowingContinuation { ready in
             listener.stateUpdateHandler = { state in
@@ -231,7 +252,7 @@ enum NearbyShare {
             }
             listener.start(queue: .global())
         }
-        try await send([source.appendingPathComponent("big.bin"), source.appendingPathComponent("empty.txt")], from: "check", to: .hostPort(host: .ipv4(.loopback), port: port))
+        try await send([source.appendingPathComponent("big.bin"), source.appendingPathComponent("empty.txt")], from: "check\nSender", to: .hostPort(host: .ipv4(.loopback), port: port))
         var results = received.makeAsyncIterator()
         guard let urls = try await results.next(), urls.map(\.lastPathComponent) == ["big 2.bin", "empty.txt"], try Data(contentsOf: urls[0]) == big, try Data(contentsOf: urls[1]).isEmpty,
               try Data(contentsOf: inbox.appendingPathComponent("big.bin")) == Data("old".utf8),
@@ -417,30 +438,40 @@ extension NWConnection {
     }
 
     private func incoming(_ connection: NWConnection) {
+        guard transfers.count < 8, !prompting else { connection.cancel(); return }
         connection.start(queue: .global())
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         let id = UUID()
         transfers[id] = Task {
+            var accepted = false
             defer { transfers.removeValue(forKey: id) }
             do {
-                let (offer, saved) = try await NearbyShare.receive(connection, into: downloads) { offer in self.ask(offer) }
+                let (offer, saved) = try await NearbyShare.receive(connection, into: downloads) { offer in
+                    accepted = self.ask(offer)
+                    return accepted
+                }
                 guard !saved.isEmpty, !Task.isCancelled else { return }
                 let alert = NSAlert(); alert.messageText = "Received \(saved.count) file\(saved.count == 1 ? "" : "s") from \(offer.sender)"
                 alert.informativeText = "Saved to Downloads."; alert.addButton(withTitle: "Show"); alert.addButton(withTitle: "OK")
                 if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.activateFileViewerSelecting(saved) }
-            } catch { if !Task.isCancelled { explain("Receiving files failed: \(error.localizedDescription)") } }
+            } catch {
+                // Untrusted, unaccepted offers must not be able to flood the app with error dialogs.
+                if accepted && !Task.isCancelled { explain("Receiving files failed: \(error.localizedDescription)") }
+            }
         }
     }
 
     private func ask(_ offer: NearbyShare.Offer) -> Bool {
-        guard !prompting else { return false } // one request at a time; extra requests are declined
+        guard listener != nil, !prompting, !Task.isCancelled else { return false } // queued offers must not prompt after turning sharing off
         prompting = true; defer { prompting = false }
         let total = ByteCountFormatter.string(fromByteCount: offer.files.reduce(0) { $0 + $1.size }, countStyle: .file)
-        let list = offer.files.prefix(8).map(\.name).joined(separator: "\n") + (offer.files.count > 8 ? "\n…and \(offer.files.count - 8) more" : "")
+        let list = offer.files.prefix(8).map { NearbyShare.displayName($0.name) }.joined(separator: "\n") + (offer.files.count > 8 ? "\n…and \(offer.files.count - 8) more" : "")
         NSApp.requestUserAttention(.informationalRequest)
         let alert = NSAlert(); alert.messageText = "“\(offer.sender)” wants to send you \(offer.files.count) file\(offer.files.count == 1 ? "" : "s") (\(total))"
         alert.informativeText = list + "\n\nThe sender's name is not verified; accept only if you expect these files. Accepted files are saved to Downloads."
-        alert.addButton(withTitle: "Accept"); alert.addButton(withTitle: "Decline")
-        return alert.runModal() == .alertFirstButtonReturn
+        alert.addButton(withTitle: "Accept"); alert.addButton(withTitle: "Decline"); alert.addButton(withTitle: "Decline and Turn Off")
+        let response = alert.runModal()
+        if response == .alertThirdButtonReturn { AppPreferences.shared.nearbyEnabled = false }
+        return response == .alertFirstButtonReturn
     }
 }

@@ -149,7 +149,7 @@ struct PaneView: View {
                     if pane.slowLoad { Text("Waiting for macOS permission or a slow disk…").foregroundStyle(.orange).help("macOS may be asking for access to this folder, or a network disk is not responding.") }
                     else { Text(statusText) }
                     Spacer()
-                    if pane.query.isEmpty { Text(availableSpace).lineLimit(1) }
+                    if pane.query.isEmpty { Text(pane.availableSpace).lineLimit(1) }
                     else { Text(pane.search.status).lineLimit(1) }
                 }.font(.system(size: 11)).foregroundStyle(.secondary).padding(.horizontal, 12).frame(height: 28)
             }
@@ -195,11 +195,10 @@ struct PaneView: View {
         }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.trailing, 9).background(Color(nsColor: .controlBackgroundColor))
     }
     var statusText: String {
-        let column = pane.mode == .columns && pane.query.isEmpty ? pane.columnEntries.last { $0.contains { pane.selection.contains($0.id) } } : nil
-        let count = column.map { pane.sorted($0).count } ?? pane.shown.count
+        let column = pane.mode == .columns && pane.query.isEmpty ? pane.shownColumns.last { $0.contains { pane.selection.contains($0.id) } } : nil
+        let count = column?.count ?? pane.shown.count
         return pane.selection.isEmpty ? "\(count) item\(count == 1 ? "" : "s")" : "\(pane.selection.count) of \(count) selected"
     }
-    var availableSpace: String { if let value = try? pane.url.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity { return ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .file) + " available" }; return "" }
     var breadcrumbs: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
@@ -329,11 +328,11 @@ struct PaneView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
                 HStack(spacing: 0) {
-                    ForEach(Array(pane.columnEntries.enumerated()), id: \.offset) { index, entries in
+                    ForEach(Array(pane.shownColumns.enumerated()), id: \.offset) { index, entries in
                         ScrollViewReader { columnProxy in
                             ScrollView {
                                 LazyVStack(spacing: 1) {
-                                    ForEach(pane.sorted(index == 0 && !pane.query.isEmpty ? pane.shown : entries)) { item in
+                                    ForEach(index == 0 && !pane.query.isEmpty ? pane.shown : entries) { item in
                                         HStack(spacing: 6) { FileIcon(url: item.url, size: 17); Text(item.name).font(.system(size: 12, weight: pane.selection.contains(item.id) || pane.columnFolders.contains(item.url) ? .medium : .regular)).lineLimit(1); Spacer(); cloud(item); if item.isDirectory { Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary) } }
                                             .padding(.horizontal, 7).frame(height: 28).modifier(RowHighlight(selected: pane.selection.contains(item.id) || pane.columnFolders.contains(item.url)))
                                             .contentShape(Rectangle()).onTapGesture(count: 2) { focusFiles(); workspace.open([item.url]) }
@@ -380,7 +379,7 @@ struct PaneView: View {
             Divider()
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
-                    HStack(spacing: 12) {
+                    LazyHStack(spacing: 12) {
                         ForEach(pane.shown) { item in
                             VStack { FileIcon(url: item.url, size: 64); Text(item.name).font(.system(size: 11)).lineLimit(1) }.padding(7).frame(width: 95).modifier(RowHighlight(selected: pane.selection.contains(item.id))).contentShape(Rectangle()).onTapGesture(count: 2) { focusFiles(); workspace.open([item.url]) }.onTapGesture { focusFiles(); workspace.select(item) }.help(item.url.path).id(item.id).accessibilityElement(children: .combine).accessibilityAddTraits(.isButton).accessibilityAddTraits(pane.selection.contains(item.id) ? .isSelected : []).accessibilityAction { focusFiles(); workspace.select(item) }.accessibilityAction(named: "Open") { focusFiles(); workspace.open([item.url]) }.contextMenu { FileContextMenu(workspace: workspace, pane: pane, entry: item) }.onDrag { drag(item) }
                         }
@@ -444,7 +443,19 @@ struct SearchSummary: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack {
                     ForEach(search.plan.filters) { filter in
-                        HStack(spacing: 4) { Text(filter.label); Button { pane.query = pane.query.replacingOccurrences(of: filter.expression, with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .semibold)) }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Remove filter \(filter.label)") }.padding(.horizontal, 8).padding(.vertical, 4).background(Color.accentColor.opacity(0.12), in: Capsule()).contextMenu { Button("Edit Filter…") { if let text = prompt("Edit Filter", message: "Use natural language or an explicit operator.", value: filter.expression) { pane.query = pane.query.replacingOccurrences(of: filter.expression, with: text) } } }.help(filter.expression)
+                        HStack(spacing: 4) {
+                            Text(filter.label)
+                            Button {
+                                if let query = filter.replacing(in: pane.query, with: "") { pane.query = query }
+                            } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .semibold)) }
+                                .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Remove filter \(filter.label)")
+                        }.padding(.horizontal, 8).padding(.vertical, 4).background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .contextMenu {
+                                Button("Edit Filter…") {
+                                    if let text = prompt("Edit Filter", message: "Use natural language or an explicit operator.", value: filter.expression),
+                                       let query = filter.replacing(in: pane.query, with: text) { pane.query = query }
+                                }
+                            }.help(filter.expression)
                     }
                 }
             }
@@ -620,7 +631,7 @@ struct FileContextMenu: View {
         }
         Button("Show in Finder") { prepare(); workspace.reveal() }
         Button("Copy Pathname") { prepare(); workspace.copy(path: true) }
-        if CloudLocations.locations().contains(where: { entry.url.path.hasPrefix($0.path + "/") }) {
+        if CloudLocations.locations().contains(where: { pathIsWithin(entry.url.path, $0.path) }) {
             Button("Download Now") { prepare(); CloudLocations.download(pane.selected) }
             Button("Remove Download…") { prepare(); CloudLocations.evict(pane.selected) }
         }

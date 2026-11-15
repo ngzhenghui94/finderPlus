@@ -12,6 +12,14 @@ struct SearchFilter: Identifiable {
     let id = UUID()
     let label: String
     let expression: String
+    let source: String
+    let sourceRange: NSRange
+
+    func replacing(in query: String, with replacement: String) -> String? {
+        // A chip belongs to one exact query, including its Unicode representation.
+        guard query.utf8.elementsEqual(source.utf8), let range = Range(sourceRange, in: query) else { return nil }
+        return query.replacingCharacters(in: range, with: replacement)
+    }
 }
 
 private enum SearchDateField { case modified, created, downloaded }
@@ -120,7 +128,7 @@ private struct QueryParser {
         }
         if invalidBoolean {
             predicate = .name(original)
-            filters = [SearchFilter(label: "Literal name", expression: original)]
+            filters = [SearchFilter(label: "Literal name", expression: original, source: original, sourceRange: NSRange(location: 0, length: original.utf16.count))]
         }
         return SearchPlan(filters: filters,
                           explanation: "Local search; symlinks and package descendants are excluded. AND is implicit; OR, NOT and parentheses are supported. Quotes preserve literal words. Dates use the local calendar; last week means the previous calendar week. KB/MB/GB/TB use binary units. Download source requires recorded metadata. Content and OCR require explicit opt-in. Limits: text 8 MiB; PDF 32 MiB/200 pages; OCR 32 MiB/4096 px and 20 PDF pages. Metadata cache expires after 10 seconds.",
@@ -147,7 +155,7 @@ private struct QueryParser {
         }
         if values.count > 1 {
             filters.removeSubrange(filterStart...)
-            filters.append(SearchFilter(label: "Any: \(expression(start, index))", expression: expression(start, index)))
+            filters.append(SearchFilter(label: "Any: \(expression(start, index))", expression: expression(start, index), source: original, sourceRange: sourceRange(start, index)))
         }
         return values.count == 1 ? values[0] : .any(values)
     }
@@ -178,7 +186,7 @@ private struct QueryParser {
             // Keep NOT attached to its chip so removing a chip never leaves a dangling exclusion.
             if filters.count > filterStart {
                 filters.removeSubrange(filterStart...)
-                filters.append(SearchFilter(label: expression(start, index), expression: expression(start, index)))
+                filters.append(SearchFilter(label: expression(start, index), expression: expression(start, index), source: original, sourceRange: sourceRange(start, index)))
             }
             return .not(result)
         }
@@ -189,7 +197,7 @@ private struct QueryParser {
             let result = parseOr()
             if isOperator(")") { index += 1 } else { warnings.append("Missing closing parenthesis."); invalidBoolean = true }
             filters.removeSubrange(filterStart...)
-            filters.append(SearchFilter(label: expression(start, index), expression: expression(start, index)))
+            filters.append(SearchFilter(label: expression(start, index), expression: expression(start, index), source: original, sourceRange: sourceRange(start, index)))
             return result
         }
         let start = index
@@ -208,15 +216,18 @@ private struct QueryParser {
         } else {
             result = .text(token.value)
         }
-        filters.append(SearchFilter(label: label, expression: expression(start, index)))
+        filters.append(SearchFilter(label: label, expression: expression(start, index), source: original, sourceRange: sourceRange(start, index)))
         return result
     }
 
-    func expression(_ start: Int, _ end: Int) -> String {
-        guard start < end else { return "" }
+    func sourceRange(_ start: Int, _ end: Int) -> NSRange {
+        guard start < end else { return NSRange(location: 0, length: 0) }
         let first = tokens[start]
         let last = tokens[end - 1]
-        return (original as NSString).substring(with: NSRange(location: first.offset, length: last.offset + last.raw.utf16.count - first.offset))
+        return NSRange(location: first.offset, length: last.offset + last.raw.utf16.count - first.offset)
+    }
+    func expression(_ start: Int, _ end: Int) -> String {
+        (original as NSString).substring(with: sourceRange(start, end))
     }
     func phrase(_ words: [String], at start: Int? = nil) -> Bool {
         let offset = start ?? index
@@ -531,7 +542,7 @@ private final class SearchMatcher {
         guard ext == "pdf" || (contentEnabled && isText) || (ocrEnabled && type?.conforms(to: .image) == true) else { return nil }
         // Scanned metadata can be up to 10 s old: a folder may since have become a symlink out of scope, or gone online-only.
         let current = URL(fileURLWithPath: url.path) // a fresh URL, so no cached resource values
-        guard roots.contains(where: { isInside(current.resolvingSymlinksInPath().standardizedFileURL, root: $0) }),
+        guard roots.contains(where: { pathIsWithin(current.resolvingSymlinksInPath().standardizedFileURL.path, $0.path) }),
               isLocallyAvailable(current, values: try? current.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey, .volumeIsLocalKey])) else { return nil }
         let fileSize = Int64(try current.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
         // shortcut: bounded extraction keeps interactive search responsive; use a dedicated indexer for larger documents.
@@ -619,8 +630,8 @@ actor LocalSearchIndex {
         for raw in roots {
             guard raw.isFileURL else { issues.append("Search scope is not a local file URL: \(raw.absoluteString)"); continue }
             let root = raw.resolvingSymlinksInPath().standardizedFileURL
-            if acceptedRoots.contains(where: { root.path == $0.path || root.path.hasPrefix($0.path == "/" ? "/" : $0.path + "/") }) { continue }
-            acceptedRoots.removeAll { $0.path.hasPrefix(root.path == "/" ? "/" : root.path + "/") }
+            if acceptedRoots.contains(where: { pathIsWithin(root.path, $0.path) }) { continue }
+            acceptedRoots.removeAll { pathIsWithin($0.path, root.path) }
             acceptedRoots.append(root)
         }
         let scopedRoots = acceptedRoots.filter { $0.startAccessingSecurityScopedResource() }
@@ -671,7 +682,7 @@ actor LocalSearchIndex {
                     // The enumerator never follows links. skipDescendants() only after a folder: after a file or link
                     // it can skip the contents of a folder returned just before, silently dropping results.
                     if values.isSymbolicLink == true { continue }
-                    guard isInside(url, root: scanRoot) else { if values.isDirectory == true { enumerator.skipDescendants() }; continue }
+                    guard !isUndoStorageName(url.lastPathComponent), pathIsWithin(url.path, scanRoot.path) else { if values.isDirectory == true { enumerator.skipDescendants() }; continue }
                     let local = isLocallyAvailable(url, values: values)
                     if values.isDirectory == true && !local {
                         enumerator.skipDescendants()
@@ -732,11 +743,6 @@ func kernelPath(_ url: URL) -> String {
     return String(cString: resolved)
 }
 
-/// A plain path check: the scan never follows links, so resolving every result again
-/// (about 47 µs each) would only repeat what the scan guarantees.
-private func isInside(_ url: URL, root: URL) -> Bool {
-    url.path == root.path || url.path.hasPrefix(root.path == "/" ? "/" : root.path + "/")
-}
 
 private func isLocallyAvailable(_ url: URL, values: URLResourceValues?) -> Bool {
     guard values?.volumeIsLocal == true else { return false }

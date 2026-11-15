@@ -37,14 +37,24 @@ import Foundation
             throw OperationFailure.message("Columns self-check: \(step) (selection \(pane.selection.map { $0.components(separatedBy: root.lastPathComponent).last ?? $0 }), columns \(pane.columnEntries.map(\.count)))")
         }
         pane.load(); try await wait("root listing") { !pane.loading }
+        guard pane.shownColumns.first?.map(\.id) == pane.shown.map(\.id) else {
+            throw OperationFailure.message("Loaded columns and the root listing must share sort order")
+        }
+        let loadedVolumes = pane.volumes, loadedSpace = pane.availableSpace
         _ = pane.moveInColumns(126); try await wait("↑ with nothing selected opens the first folder") { selected("a") && pane.columnEntries.count == 2 }
         _ = pane.moveInColumns(124); try await wait("→ selects the first child") { selected("a/inner") }
         _ = pane.moveInColumns(125); try await wait("↓ moves within the column") { selected("a/x.txt") && pane.columnEntries.count == 2 }
         pane.typeSelectInColumns("y"); try await wait("type-select stays in the active column") { selected("a/y.txt") && pane.columnEntries.count == 2 }
         _ = pane.moveInColumns(123); try await wait("← returns to the parent and keeps its column") { selected("a") && pane.columnEntries.count == 2 }
+        guard pane.volumes == loadedVolumes, pane.availableSpace == loadedSpace else {
+            throw OperationFailure.message("Column selection must retain cached volume and capacity data")
+        }
         // A change on disk (a finished operation or download) relists the open columns instead of closing them.
         try Data().write(to: root.appendingPathComponent("a/z.txt"))
         pane.load(refresh: true); try await wait("refresh keeps and relists open columns") { !pane.loading && selected("a") && pane.columnEntries.count == 2 && pane.columnEntries[1].count == 4 }
+        guard pane.shownColumns[1].contains(where: { $0.name == "z.txt" }) else {
+            throw OperationFailure.message("Refreshing columns must invalidate their sorted cache")
+        }
         pane.chooseColumn(pane.columnEntries[1].first { $0.name == "y.txt" }!, at: 1)
         try fm.removeItem(at: root.appendingPathComponent("a/y.txt"))
         pane.load(refresh: true); try await wait("refresh drops a deleted selection") { !pane.loading && pane.selection.isEmpty && pane.columnEntries.count == 2 && pane.columnEntries[1].count == 3 }
@@ -146,6 +156,77 @@ import Foundation
                     auditFailures.append("\(key) sorting depends on input order for equal names")
                 }
             }
+        }
+        do {
+            let preferences = AppPreferences.shared
+            let oldFoldersFirst = preferences.foldersFirst, oldGrouping = preferences.groupBy
+            defer { preferences.foldersFirst = oldFoldersFirst; preferences.groupBy = oldGrouping }
+            preferences.foldersFirst = false; preferences.groupBy = .none
+            let ordered = BrowserPane(url: root)
+            ordered.entries = Array(entries.reversed())
+            ordered.selection = Set(entries.map(\.id))
+            guard ordered.selected.map(\.lastPathComponent) == ["a.txt", "b.txt", "c.txt", "folder"] else {
+                throw OperationFailure.message("Selected files must follow displayed name order")
+            }
+            ordered.ascending = false
+            guard ordered.selected.map(\.lastPathComponent) == ["folder", "c.txt", "b.txt", "a.txt"] else {
+                throw OperationFailure.message("Selected files must follow descending name order")
+            }
+            ordered.entries = Array(entries.prefix(3)); ordered.sortKey = "Modified"; ordered.ascending = true
+            ordered.selection = Set(ordered.entries.map(\.id))
+            guard ordered.selected.map(\.lastPathComponent) == ["c.txt", "b.txt", "a.txt"] else {
+                throw OperationFailure.message("Selected files must follow modified-date order")
+            }
+            ordered.entries = entries; ordered.sortKey = "Name"; preferences.groupBy = .size
+            ordered.selection = Set(entries.map(\.id))
+            for mode in [BrowserMode.list, .icons] {
+                ordered.mode = mode
+                guard ordered.selected.map(\.lastPathComponent) == ["b.txt", "c.txt", "a.txt", "folder"] else {
+                    throw OperationFailure.message("Selected files must follow grouped display order")
+                }
+            }
+            for mode in [BrowserMode.gallery, .columns] {
+                ordered.mode = mode
+                guard ordered.selected.map(\.lastPathComponent) == ["a.txt", "b.txt", "c.txt", "folder"] else {
+                    throw OperationFailure.message("Ungrouped views must retain sorted selection order")
+                }
+            }
+            let offscreen = root.appendingPathComponent("not-in-list").path
+            ordered.columnEntries = [entries, [duplicateName]]
+            ordered.selection = [entries[1].id, duplicateName.id, offscreen]
+            guard ordered.selected.map(\.path) == [entries[1].id] + [duplicateName.id, offscreen].sorted() else {
+                throw OperationFailure.message("Deeper-column and offscreen selections need a deterministic path fallback")
+            }
+            preferences.groupBy = .none
+            guard ordered.shownColumns[0].map(\.name) == ["a.txt", "b.txt", "c.txt", "folder"] else { throw OperationFailure.message("Column cache initial sort") }
+            ordered.ascending = false
+            guard ordered.shownColumns[0].map(\.name) == ["folder", "c.txt", "b.txt", "a.txt"] else { throw OperationFailure.message("Column cache ignores descending sort") }
+            ordered.sortKey = "Size"
+            guard ordered.shownColumns[0].filter({ !$0.isDirectory }).map(\.name) == ["b.txt", "c.txt", "a.txt"] else { throw OperationFailure.message("Column cache ignores sort key") }
+            ordered.filter = "a.txt"
+            guard ordered.shownColumns.map({ $0.map(\.name) }) == [["a.txt"], ["a.txt"]] else { throw OperationFailure.message("Column cache ignores filter") }
+            ordered.filter = ""; ordered.sortKey = "Name"; ordered.ascending = true
+            preferences.foldersFirst = true
+            guard ordered.shownColumns[0].first?.name == "folder", ordered.shown.first?.name == "folder" else { throw OperationFailure.message("Caches ignore folders-first preference") }
+            preferences.foldersFirst = false
+            guard ordered.shownColumns[0].first?.name == "a.txt", ordered.shown.first?.name == "a.txt" else { throw OperationFailure.message("Caches retain stale folders-first ordering") }
+            ordered.columnEntries[0] = [entries[2]]
+            ordered.columnEntries.append([entries[1]])
+            guard ordered.shownColumns.map({ $0.map(\.name) }) == [["c.txt"], ["a.txt"], ["b.txt"]] else { throw OperationFailure.message("Column cache ignores refreshed or newly loaded entries") }
+            ordered.columnEntries.removeLast()
+            guard ordered.shownColumns.count == 2 else { throw OperationFailure.message("Column cache retains closed columns") }
+            let cachedColumns = ordered.shownColumns, cachedVolumes = ordered.volumes, cachedSpace = ordered.availableSpace
+            ordered.selection = [entries[2].id]
+            guard ordered.shownColumns == cachedColumns, ordered.volumes == cachedVolumes, ordered.availableSpace == cachedSpace else {
+                throw OperationFailure.message("Selection changes must not change cached folder data")
+            }
+        }
+        let undoName = ".FinderPlus-00000000-0000-0000-0000-000000000002"
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(undoName), withIntermediateDirectories: false)
+        _ = try file(".FinderPlus-user-file", bytes: 0, daysAgo: 0)
+        let hiddenNames = try BrowserPane.listing(root, hidden: true).map(\.name)
+        guard !hiddenNames.contains(undoName), hiddenNames.contains(".FinderPlus-user-file") else {
+            throw OperationFailure.message("Hidden listings must exclude strict undo names, not user lookalikes")
         }
         let missing = root.appendingPathComponent("temporarily-unavailable")
         for backward in [true, false] {

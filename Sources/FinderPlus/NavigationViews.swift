@@ -50,7 +50,7 @@ struct SidebarView: View {
         }.background(.ultraThinMaterial)
         .contextMenu { Button("New Sidebar Group…") { workspace.newGroup() }; Button("Add Current Folder") { workspace.addFavorite() }; Button("Show Hidden Locations") { workspace.hiddenLocations = []; workspace.saveSidebar() } }
     }
-    var volumes: [URL] { (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeIsInternalKey], options: [.skipHiddenVolumes]) ?? []).filter { $0.path != "/" && !$0.path.hasPrefix("/System/") && !workspace.hiddenLocations.contains($0.path) } }
+    var volumes: [URL] { pane.volumes.filter { !workspace.hiddenLocations.contains($0.path) } }
     func heading(_ title: String) -> some View { Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.top, 14).padding(.bottom, 4).padding(.leading, 8).accessibilityAddTraits(.isHeader) }
     func row(_ name: String, _ url: URL, _ icon: String, location: Bool = false) -> some View {
         Button { pane.navigate(url) } label: { Label(name, systemImage: icon).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading) }

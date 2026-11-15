@@ -63,7 +63,7 @@ struct FolderComparison {
     static func compare(left: URL, right: URL, allowCloudDownloads: Bool = false) throws -> FolderComparison {
         let left = left.standardizedFileURL.resolvingSymlinksInPath()
         let right = right.standardizedFileURL.resolvingSymlinksInPath()
-        guard left != right, !left.path.hasPrefix(right.path + "/"), !right.path.hasPrefix(left.path + "/") else { throw OperationFailure.message("Choose separate, non-nested folders.") }
+        guard !pathIsWithin(left.path, right.path), !pathIsWithin(right.path, left.path) else { throw OperationFailure.message("Choose separate, non-nested folders.") }
         let a = try inventory(left, allowCloudDownloads: allowCloudDownloads)
         let b = try inventory(right, allowCloudDownloads: allowCloudDownloads)
         let items = Set(a.keys).union(b.keys).sorted().map { path -> Item in
@@ -90,13 +90,13 @@ struct FolderComparison {
             try Task.checkCancellation()
             // FinderPlus undo storage is not user data; syncing it would be refused by the operation queue.
             // skipDescendants only after a folder: after a file it can skip a folder returned just before.
-            if enumeratedURL.lastPathComponent.hasPrefix(".FinderPlus-") {
+            if isUndoStorageName(enumeratedURL.lastPathComponent) {
                 if (try? enumeratedURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true { enumerator.skipDescendants() }
                 continue
             }
             // Normalize the parent, not the item: symlinks must remain symlinks.
             let url = enumeratedURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().appendingPathComponent(enumeratedURL.lastPathComponent)
-            guard url.path.hasPrefix(root.path + "/") else { throw OperationFailure.message("An enumerated item escaped the comparison folder.") }
+            guard url.path != root.path, pathIsWithin(url.path, root.path) else { throw OperationFailure.message("An enumerated item escaped the comparison folder.") }
             let snapshot = try Snapshot(url, allowCloudDownloads: allowCloudDownloads)
             items[String(url.path.dropFirst(root.path.count + 1))] = snapshot
         }
@@ -117,7 +117,7 @@ struct FolderComparison {
         func validate(allowCloudDownloads: Bool) throws {
             for (url, root) in [(source, sourceRoot), (destination, destinationRoot)] {
                 let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
-                guard parent == root.path || parent.hasPrefix(root.path + "/") else {
+                guard pathIsWithin(parent, root.path) else {
                     throw OperationFailure.message("A comparison path now leaves its reviewed folder: \(url.path). Compare again.")
                 }
             }
@@ -181,6 +181,11 @@ struct FolderComparison {
         try Data("new".utf8).write(to: left.appendingPathComponent("nested/new"))
         try fm.createDirectory(at: left.appendingPathComponent(".FinderPlus-\(UUID().uuidString)"), withIntermediateDirectories: false)
         try Data("held".utf8).write(to: left.appendingPathComponent(".FinderPlus-\(UUID().uuidString)"))
+        for folder in [left, right] {
+            try Data("user data".utf8).write(to: folder.appendingPathComponent(".FinderPlus-not-undo"))
+            try fm.createDirectory(at: folder.appendingPathComponent(".FinderPlus-user-folder"), withIntermediateDirectories: false)
+            try Data("child".utf8).write(to: folder.appendingPathComponent(".FinderPlus-user-folder/child"))
+        }
         // Links next to a folder must not hide its contents (skipDescendants after a non-folder used to).
         let linked = base.appendingPathComponent("linked"), empty = base.appendingPathComponent("empty")
         try fm.createDirectory(at: linked.appendingPathComponent("deep"), withIntermediateDirectories: true)
@@ -189,7 +194,11 @@ struct FolderComparison {
         for index in 0..<12 { try fm.createSymbolicLink(at: linked.appendingPathComponent("link\(index)"), withDestinationURL: linked.appendingPathComponent("deep")) }
         guard try compare(left: linked, right: empty).items.contains(where: { $0.path == "deep/needle" }) else { throw OperationFailure.message("Comparison skipped a folder next to symlinks") }
         let comparison = try compare(left: left, right: right)
-        guard !comparison.items.contains(where: { $0.path.hasPrefix(".FinderPlus-") }) else { throw OperationFailure.message("Comparison listed FinderPlus undo storage") }
+        guard !comparison.items.contains(where: { isUndoStorageName($0.path) }) else { throw OperationFailure.message("Comparison listed FinderPlus undo storage") }
+        guard comparison.items.contains(where: { $0.path == ".FinderPlus-not-undo" }),
+              comparison.items.contains(where: { $0.path == ".FinderPlus-user-folder/child" }) else {
+            throw OperationFailure.message("Comparison hid similarly named user files or folder descendants")
+        }
         guard comparison.items.first(where: { $0.path == "changed" })?.kind == .different,
               comparison.items.first(where: { $0.path == "same" })?.kind == .equal,
               comparison.items.first(where: { $0.path == "nested/new" })?.kind == .onlyLeft else { throw OperationFailure.message("Recursive comparison self-check failed") }

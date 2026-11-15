@@ -17,6 +17,15 @@ func ancestorPaths(_ path: String) -> [String] {
     }
 }
 
+func isUndoStorageName(_ name: String) -> Bool {
+    name.hasPrefix(".FinderPlus-") && name.utf8.count == 48 && UUID(uuidString: String(name.dropFirst(12))) != nil
+}
+
+/// Inclusive containment for normalized paths, including the filesystem root.
+func pathIsWithin(_ path: String, _ root: String) -> Bool {
+    path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+}
+
 enum ConflictChoice: Sendable { case keepBoth, skip, replace, merge, cancel }
 struct OperationConflict: Sendable {
     let source: URL
@@ -64,6 +73,14 @@ struct OperationRecord: Codable, Equatable {
     var pendingForward: Bool = true
     var artifacts: [String] = []
     var error: String? = nil
+    /// Removed empty staging roots and their containing directory identities; Undo allocates fresh roots.
+    var releasedStorage: [String: String]? = nil
+    var isFinished: Bool {
+        switch state {
+        case "committed", "undone", "cancelled", "superseded": return true
+        default: return false
+        }
+    }
 }
 struct OperationStorage: Codable, Equatable {
     var path: String
@@ -74,6 +91,7 @@ struct OperationStorage: Codable, Equatable {
     var signature: String?
     var pendingTrash: Data?
     var trashedAt: String?
+    var removing: Bool? = nil
 }
 
 struct OperationJournal: Codable, Equatable {
@@ -295,14 +313,19 @@ actor OperationsEngine {
             }
             guard record.artifacts.allSatisfy({ path in
                 let name = URL(fileURLWithPath: path).lastPathComponent
-                return path.hasPrefix("/") && name.hasPrefix(".FinderPlus-") && UUID(uuidString: String(name.dropFirst(12))) != nil
+                return path.hasPrefix("/") && isUndoStorageName(name)
             }) else { throw OperationFailure.message("Invalid journal staging reference.") }
+            guard (record.releasedStorage ?? [:]).allSatisfy({ path, parent in
+                path.hasPrefix("/") && isUndoStorageName(URL(fileURLWithPath: path).lastPathComponent)
+                    && !parent.isEmpty && !record.artifacts.contains(path)
+            }) else { throw OperationFailure.message("Invalid released staging reference.") }
         }
         let registered = Set(loaded.records.flatMap(\.artifacts))
         let storage = loaded.storage ?? []
         guard Set(storage.map(\.path)).count == storage.count else { throw OperationFailure.message("Duplicate journal storage references.") }
         for entry in storage {
             guard registered.contains(entry.path), !entry.parent.isEmpty,
+                  entry.removing != true || (entry.signature != nil && entry.pendingTrash == nil && entry.trashedAt == nil),
                   entry.signature.map({ $0.count == 64 && $0.allSatisfy(\.isHexDigit) }) ?? true,
                   entry.trashedAt.map({ $0.hasPrefix("/") }) ?? true else {
                 throw OperationFailure.message("Invalid retained storage identity.")
@@ -312,7 +335,7 @@ actor OperationsEngine {
     }
 
     func status() -> (Bool, Bool, [OperationsRecovery], String?) {
-        let recovery = journal.records.filter { !["committed", "undone", "cancelled", "superseded"].contains($0.state) }
+        let recovery = journal.records.filter { !$0.isFinished }
             .map { OperationsRecovery(id: $0.id, title: $0.title, detail: $0.error ?? "Interrupted operation. Review and roll back its validated changes.") }
         let clearing = journal.clearingHistory == true
         return (!clearing && journal.records.contains { $0.state == "committed" },
@@ -348,7 +371,7 @@ actor OperationsEngine {
         let cut = records.count - historyLimit
         guard cut > 0 else { return records }
         return records.enumerated().filter { index, record in
-            index >= cut || !["committed", "cancelled", "superseded"].contains(record.state) || !record.artifacts.isEmpty
+            index >= cut || !record.isFinished || record.state == "undone" || !record.artifacts.isEmpty
                 || record.moves.contains { $0.trashBookmark != nil && $0.applied }
         }.map(\.element)
     }
@@ -492,6 +515,81 @@ actor OperationsEngine {
         return root.appendingPathComponent("item")
     }
 
+    private func restoreStorage(for destination: String, record: Int) throws {
+        let root = URL(fileURLWithPath: destination).deletingLastPathComponent()
+        guard let parent = journal.records[record].releasedStorage?[root.path] else { return }
+        guard try parentIdentity(root) == parent, try OperationSnapshot.capture(root) == nil else {
+            throw OperationFailure.message("Released staging location or its parent changed; Undo left current files untouched: \(root.path)")
+        }
+        let fresh = try stage(in: root.deletingLastPathComponent(), record: record).deletingLastPathComponent()
+        let identity = try parentIdentity(fresh.appendingPathComponent("item"))
+        for index in journal.records[record].moves.indices {
+            if pathIsWithin(journal.records[record].moves[index].from, root.path) {
+                journal.records[record].moves[index].from = fresh.path + String(journal.records[record].moves[index].from.dropFirst(root.path.count))
+                journal.records[record].moves[index].fromParent = identity
+            }
+            if pathIsWithin(journal.records[record].moves[index].to, root.path) {
+                journal.records[record].moves[index].to = fresh.path + String(journal.records[record].moves[index].to.dropFirst(root.path.count))
+                journal.records[record].moves[index].toParent = identity
+            }
+        }
+        journal.records[record].releasedStorage?[root.path] = nil
+        try persist()
+    }
+
+    /// Journal the removal before rmdir, which cannot remove nonempty storage even if it changes.
+    private func cleanupEmptyStorage(_ record: Int? = nil, pendingOnly: Bool = false) async throws {
+        let control = OperationControl()
+        for entry in journal.storage ?? [] where entry.trashedAt == nil && entry.pendingTrash == nil {
+            let eligible: Bool
+            if let record { eligible = journal.records[record].artifacts.contains(entry.path) }
+            else {
+                eligible = journal.records.contains { $0.artifacts.contains(entry.path) } &&
+                    journal.records.allSatisfy { $0.isFinished || !$0.artifacts.contains(entry.path) }
+            }
+            guard entry.removing == true || (!pendingOnly && eligible) else { continue }
+            let url = URL(fileURLWithPath: entry.path)
+            let identity: OperationSnapshot?
+            do { identity = try OperationSnapshot.capture(url) }
+            catch {
+                if entry.removing == true { throw error }
+                continue
+            }
+            if let identity {
+                do {
+                    guard identity.type == FileAttributeType.typeDirectory.rawValue else {
+                        throw OperationFailure.message("Staging storage is no longer a directory: \(entry.path)")
+                    }
+                    guard try fm.contentsOfDirectory(atPath: entry.path).isEmpty else {
+                        if entry.removing == true { throw OperationFailure.message("Storage changed during empty-folder cleanup: \(entry.path)") }
+                        continue
+                    }
+                    try await validateStorage(entry, at: url, checkParent: true, control: control)
+                } catch {
+                    if entry.removing == true { throw error }
+                    continue // Changed or unsealed storage is never eligible for automatic removal.
+                }
+                guard let index = journal.storage?.firstIndex(where: { $0.path == entry.path }) else { continue }
+                journal.storage![index].removing = true
+                try persist()
+                guard try OperationSnapshot.capture(url) == identity else {
+                    throw OperationFailure.message("Staging storage changed before empty-folder cleanup: \(entry.path)")
+                }
+                guard rmdir(entry.path) == 0 else {
+                    throw OperationFailure.message("Cannot remove empty staging folder: \(entry.path): \(String(cString: strerror(errno)))")
+                }
+            } else if entry.removing != true { continue }
+            for owner in journal.records.indices where journal.records[owner].artifacts.contains(entry.path) {
+                if journal.records[owner].releasedStorage == nil { journal.records[owner].releasedStorage = [:] }
+                journal.records[owner].releasedStorage![entry.path] = entry.parent
+                journal.records[owner].artifacts.removeAll { $0 == entry.path }
+            }
+            journal.storage?.removeAll { $0.path == entry.path }
+            ownedArtifactNames.remove(url.lastPathComponent)
+            try persist()
+        }
+    }
+
     private func copyTree(_ source: URL, _ destination: URL, control: OperationControl, progress: Progress) async throws {
         try await control.checkpoint()
         try local(source)
@@ -538,20 +636,24 @@ actor OperationsEngine {
         var step = journal.records[record].moves[index]
         guard step.applied != forward else { return }
         let source = URL(fileURLWithPath: forward ? step.from : step.to)
-        let destination = URL(fileURLWithPath: forward ? step.to : step.from)
-        let destinationParentMatches: Bool
-        if forward && step.trashBookmark != nil { destinationParentMatches = true }
-        else { destinationParentMatches = try parentIdentity(destination) == (forward ? step.toParent : step.fromParent) }
-        guard try parentIdentity(source) == (forward ? step.fromParent : step.toParent),
-              destinationParentMatches else {
+        guard try parentIdentity(source) == (forward ? step.fromParent : step.toParent) else {
             throw OperationFailure.message("A parent directory moved or changed. Restore its original location before retrying: \(source.path)")
         }
-        guard exists(source), !exists(destination) else { throw OperationFailure.message("Refusing to overwrite or recover changed paths: \(source.path) → \(destination.path)") }
+        guard exists(source) else { throw OperationFailure.message("File no longer exists: \(source.path)") }
         if !fingerprinted {
             guard try await signature(source, control: control, contents: step.metadataOnly != true) == step.signature else { throw OperationFailure.message("File changed since this operation; refusing to overwrite it: \(source.path)") }
         }
+        try restoreStorage(for: forward ? step.to : step.from, record: record)
+        step = journal.records[record].moves[index]
+        let destination = URL(fileURLWithPath: forward ? step.to : step.from)
+        if !(forward && step.trashBookmark != nil) {
+            guard try parentIdentity(destination) == (forward ? step.toParent : step.fromParent) else {
+                throw OperationFailure.message("A parent directory moved or changed. Restore its original location before retrying: \(destination.path)")
+            }
+        }
+        guard !exists(destination) else { throw OperationFailure.message("Refusing to overwrite or recover changed paths: \(source.path) → \(destination.path)") }
         for entry in journal.storage ?? [] where entry.signature != nil && entry.trashedAt == nil {
-            if source.path.hasPrefix(entry.path + "/") || destination.path.hasPrefix(entry.path + "/") {
+            if pathIsWithin(source.path, entry.path) || pathIsWithin(destination.path, entry.path) {
                 try await validateStorage(entry, at: URL(fileURLWithPath: entry.path), checkParent: true, control: control)
             }
         }
@@ -576,7 +678,7 @@ actor OperationsEngine {
 
     private func move(_ source: URL, _ destination: URL, record: Int, control: OperationControl, trash: Bool = false) async throws {
         if try kind(source) == .typeDirectory {
-            let retained = journal.records.flatMap(\.artifacts).contains { $0.hasPrefix(source.path + "/") && exists(URL(fileURLWithPath: $0)) }
+            let retained = journal.records.flatMap(\.artifacts).contains { pathIsWithin($0, source.path) && exists(URL(fileURLWithPath: $0)) }
             guard !retained else { throw OperationFailure.message("This folder contains retained FinderPlus undo storage. Move its contents instead, or leave the folder in place while this undo history is needed: \(source.path)") }
         }
         let fingerprint = try await signature(source, control: control, contents: false)
@@ -619,7 +721,7 @@ actor OperationsEngine {
         try await control.checkpoint()
         let canonicalSource = source.resolvingSymlinksInPath().standardizedFileURL.path
         let canonicalDestination = requested.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(requested.lastPathComponent).standardizedFileURL.path
-        guard canonicalSource != canonicalDestination, !canonicalDestination.hasPrefix(canonicalSource + "/") else { throw OperationFailure.message("An item cannot be copied or moved into itself: \(source.path)") }
+        guard !pathIsWithin(canonicalDestination, canonicalSource) else { throw OperationFailure.message("An item cannot be copied or moved into itself: \(source.path)") }
         var destination = requested
         var approvedDestination: String?
         if exists(destination) {
@@ -650,11 +752,11 @@ actor OperationsEngine {
             return
         }
         try local(source) // a rename never reads the item; a copy does
-        let before = try await signature(source, control: control)
         let staged = try stage(in: destination.deletingLastPathComponent(), record: record)
         try await copyTree(source, staged, control: control, progress: progress)
         await progress(0.92, "Verifying " + source.lastPathComponent)
-        guard try await signature(source, control: control) == before, try await signature(staged, control: control) == before else {
+        let verified = try await signature(source, control: control)
+        guard try await signature(staged, control: control) == verified else {
             throw OperationFailure.message("Verification failed or source changed. Original and staged data were retained: \(source.path)")
         }
         guard exists(destination) == (approvedDestination != nil) else {
@@ -669,7 +771,7 @@ actor OperationsEngine {
         }
         try await move(staged, destination, record: record, control: control)
         if moving {
-            guard try await signature(source, control: control) == before else { throw OperationFailure.message("Source changed after copying; original retained.") }
+            guard try await signature(source, control: control) == verified else { throw OperationFailure.message("Source changed after copying; original retained.") }
             // Between disks the original goes to the Trash, so emptying it frees the space; Undo restores it from there.
             // Volumes without a Trash (network shares) keep it in hidden undo storage as before.
             if (try? fm.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: source, create: true)) != nil {
@@ -721,14 +823,14 @@ actor OperationsEngine {
         var relocated: [String: String] = [:]
         for index in storage.indices {
             let old = storage[index].path
-            if old == source.path || old.hasPrefix(source.path + "/") {
+            if pathIsWithin(old, source.path) {
                 let new = destination.path + String(old.dropFirst(source.path.count))
                 storage[index].path = new
                 storage[index].parent = try parentIdentity(URL(fileURLWithPath: new))
                 relocated[old] = new
             }
             let root = storage[index].path
-            if source.path.hasPrefix(root + "/") || destination.path.hasPrefix(root + "/") {
+            if pathIsWithin(source.path, root) || pathIsWithin(destination.path, root) {
                 storage[index].signature = nil
             }
         }
@@ -775,7 +877,7 @@ actor OperationsEngine {
     private func markStorageTrashed(_ index: Int, destination: URL) {
         guard var storage = journal.storage else { return }
         let root = storage[index].path
-        for item in storage.indices where storage[item].path == root || storage[item].path.hasPrefix(root + "/") {
+        for item in storage.indices where pathIsWithin(storage[item].path, root) {
             storage[item].trashedAt = destination.path + String(storage[item].path.dropFirst(root.count))
             storage[item].pendingTrash = nil
         }
@@ -786,9 +888,10 @@ actor OperationsEngine {
         guard try Self.historyRevision(journal) == scope.revision else {
             throw OperationFailure.message("File history changed after confirmation. Review Clear History again.")
         }
-        guard !journal.records.contains(where: { !["committed", "undone", "cancelled", "superseded"].contains($0.state) }) else {
+        guard !journal.records.contains(where: { !$0.isFinished }) else {
             throw OperationFailure.message("Resolve interrupted operations before clearing history.")
         }
+        try await cleanupEmptyStorage(pendingOnly: true)
         let registered = Set(journal.records.flatMap(\.artifacts))
         let entries = journal.storage ?? []
         for path in registered where !entries.contains(where: { $0.path == path }) {
@@ -820,7 +923,7 @@ actor OperationsEngine {
         try persist()
         let finish = OperationControl()
         let pending = (journal.storage ?? []).filter { $0.trashedAt == nil }
-        let roots = pending.filter { entry in !pending.contains { other in entry.path != other.path && entry.path.hasPrefix(other.path + "/") } }
+        let roots = pending.filter { entry in !pending.contains { other in entry.path != other.path && pathIsWithin(entry.path, other.path) } }
         for root in roots {
             guard let index = journal.storage?.firstIndex(where: { $0.path == root.path }) else { throw OperationFailure.message("History storage changed unexpectedly.") }
             let url = URL(fileURLWithPath: root.path)
@@ -916,6 +1019,7 @@ actor OperationsEngine {
             try await apply(record, index, forward: false, control: control)
         }
         try await sealStorage()
+        try await cleanupEmptyStorage(record)
         journal.records[record].state = finalState
         journal.records[record].error = nil
         try persist()
@@ -943,9 +1047,10 @@ actor OperationsEngine {
         guard journal.clearingHistory != true else {
             throw OperationFailure.message("History cleanup is incomplete. Retry Clear File Operation History before starting another operation.")
         }
+        try await cleanupEmptyStorage()
         if case .abandon(let recoveryID) = request {
             guard let index = journal.records.firstIndex(where: { $0.id == recoveryID }),
-                  !["committed", "undone", "cancelled", "superseded"].contains(journal.records[index].state) else {
+                  !journal.records[index].isFinished else {
                 throw OperationFailure.message("This record no longer needs recovery.")
             }
             journal.records[index].state = "superseded"
@@ -960,14 +1065,26 @@ actor OperationsEngine {
             catch { journal.records[index].error = error.localizedDescription; try? persist(); throw error }
             return
         }
-        guard !journal.records.contains(where: { !["committed", "undone", "cancelled", "superseded"].contains($0.state) }) else {
+        guard !journal.records.contains(where: { !$0.isFinished }) else {
             throw OperationFailure.message("Resolve interrupted operations in the Operations panel before making new changes.")
         }
         if case .undo = request {
             guard let index = journal.records.lastIndex(where: { $0.state == "committed" }) else { return }
+            let applied = journal.records[index].moves.reduce(0) { $0 + ($1.applied ? 1 : 0) }
             journal.records[index].state = "undoing"; try persist()
             do { try await rollback(index, finalState: "undone") }
-            catch { journal.records[index].error = error.localizedDescription; try? persist(); throw error }
+            catch {
+                let failure = error
+                try? await reconcilePending(index, control: OperationControl())
+                if journal.records[index].pending == nil && journal.records[index].moves.reduce(0, { $0 + ($1.applied ? 1 : 0) }) == applied {
+                    journal.records[index].state = "superseded"
+                    try? await sealStorage()
+                    try? await cleanupEmptyStorage(index)
+                }
+                journal.records[index].error = failure.localizedDescription
+                try? persist()
+                throw failure
+            }
             return
         }
         if case .redo = request {
@@ -976,6 +1093,7 @@ actor OperationsEngine {
             do {
                 for step in journal.records[index].moves.indices { try await apply(index, step, forward: true, control: control) }
                 try await sealStorage()
+                try await cleanupEmptyStorage(index)
                 journal.records[index].state = "committed"; try persist()
             } catch { journal.records[index].error = error.localizedDescription; try? persist(); throw error }
             return
@@ -1068,16 +1186,23 @@ actor OperationsEngine {
                 var names = Set<String>()
                 for source in urls {
                     guard names.insert(source.lastPathComponent).inserted else { throw OperationFailure.message("Archive selections contain duplicate file names.") }
-                    let before = try await signature(source, control: control)
                     let copy = input.appendingPathComponent(source.lastPathComponent)
                     try await copyTree(source, copy, control: control, progress: progress)
-                    guard try await signature(source, control: control) == before, try await signature(copy, control: control) == before else { throw OperationFailure.message("Archive input verification failed.") }
+                    let verified = try await signature(source, control: control)
+                    guard try await signature(copy, control: control) == verified else { throw OperationFailure.message("Archive input verification failed.") }
                 }
                 let logURL = output.deletingLastPathComponent().appendingPathComponent("archive-errors")
                 try await archiveTool("/usr/bin/ditto", arguments: ["-c", "-k", "--sequesterRsrc", input.path, output.path], logURL: logURL, control: control)
                 await progress(0.95, "Checking ZIP integrity")
                 try await archiveTool("/usr/bin/unzip", arguments: ["-t", "-qq", output.path], logURL: logURL, control: control)
                 guard exists(output) else { throw OperationFailure.message("Archive tool produced no output.") }
+                try await sealStorage()
+                if let entry = journal.storage?.first(where: { $0.path == output.deletingLastPathComponent().path }) {
+                    try await validateStorage(entry, at: output.deletingLastPathComponent(), checkParent: true, control: control)
+                    try fm.removeItem(at: input)
+                    try fm.removeItem(at: logURL)
+                    if let index = journal.storage?.firstIndex(where: { $0.path == entry.path }) { journal.storage![index].signature = nil }
+                }
                 let name = urls.count == 1 ? urls[0].lastPathComponent + ".zip" : "Archive.zip"
                 try await move(output, unique(parent.appendingPathComponent(name)), record: record, control: control)
             case .synchronize(let copies):
@@ -1092,6 +1217,7 @@ actor OperationsEngine {
             case .undo, .redo, .recover, .abandon, .clearHistory: break
             }
             try await sealStorage()
+            try await cleanupEmptyStorage(record)
             journal.records[record].state = journal.records[record].moves.isEmpty ? "cancelled" : "committed"
             if journal.records[record].state == "committed" {
                 for index in journal.records.indices where journal.records[index].state == "undone" { journal.records[index].state = "superseded" }
@@ -1110,6 +1236,64 @@ actor OperationsEngine {
                 throw OperationFailure.message(journal.records[record].error!)
             }
             throw original
+        }
+    }
+
+    /// Construct old-version and interrupted-cleanup journals without weakening production validation.
+    func selfCheckStorageCleanup(in root: URL) async throws {
+        let parent = root.appendingPathComponent("legacy-empty-storage")
+        try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+        let control = OperationControl()
+        let review: Review = { _ in .cancel }
+        let progress: Progress = { _, _ in }
+        journal.records.append(OperationRecord(id: UUID(), title: "Old committed folder"))
+        try await folder(parent, "visible", record: 0, control: control)
+        try await sealStorage()
+        journal.records[0].state = "committed"
+        try persist()
+        try compact()
+        let oldRoot = journal.records[0].artifacts[0]
+        try await execute(.rename([(parent, "legacy-renamed")]), id: UUID(), title: "Unlock legacy parent", control: control, review: review, progress: progress)
+        guard journal.records[0].artifacts.isEmpty, !exists(URL(fileURLWithPath: oldRoot)) else {
+            throw OperationFailure.message("Operations self-check: legacy empty storage still locks its parent")
+        }
+        try await execute(.undo, id: UUID(), title: "Restore legacy parent", control: control, review: review, progress: progress)
+        try await execute(.undo, id: UUID(), title: "Undo migrated folder", control: control, review: review, progress: progress)
+        guard !exists(parent.appendingPathComponent("visible")), journal.records[0].artifacts.count == 1,
+              journal.records[0].artifacts[0] != oldRoot else {
+            throw OperationFailure.message("Operations self-check: migrated history cannot allocate fresh Undo storage")
+        }
+        try await execute(.redo, id: UUID(), title: "Redo migrated folder", control: control, review: review, progress: progress)
+        for removedBeforeCrash in [false, true] {
+            journal.records.append(OperationRecord(id: UUID(), title: "Interrupted empty cleanup", state: "committed"))
+            let record = journal.records.count - 1
+            let staged = try stage(in: parent, record: record).deletingLastPathComponent()
+            try await sealStorage()
+            let index = journal.storage!.firstIndex(where: { $0.path == staged.path })!
+            journal.storage![index].removing = true
+            try persist()
+            try compact()
+            if removedBeforeCrash {
+                guard rmdir(staged.path) == 0 else { throw OperationFailure.message("Operations self-check: cannot stage interrupted rmdir") }
+            }
+            try await execute(.rename([]), id: UUID(), title: "Resume empty cleanup", control: control, review: review, progress: progress)
+            guard !exists(staged), journal.records[record].artifacts.isEmpty,
+                  journal.records[record].releasedStorage?[staged.path] != nil else {
+                throw OperationFailure.message("Operations self-check: interrupted empty cleanup did not replay safely")
+            }
+        }
+        journal.records.append(OperationRecord(id: UUID(), title: "Changed storage identity", state: "committed"))
+        let record = journal.records.count - 1
+        let staged = try stage(in: parent, record: record).deletingLastPathComponent()
+        try await sealStorage()
+        try persist()
+        try compact()
+        let saved = parent.appendingPathComponent("original-storage")
+        try fm.moveItem(at: staged, to: saved)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: false)
+        try await execute(.rename([]), id: UUID(), title: "Preserve replaced empty storage", control: control, review: review, progress: progress)
+        guard exists(staged), exists(saved), journal.records[record].artifacts == [staged.path] else {
+            throw OperationFailure.message("Operations self-check: replaced empty storage was removed")
         }
     }
 }

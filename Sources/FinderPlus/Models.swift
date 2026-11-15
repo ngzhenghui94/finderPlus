@@ -169,19 +169,21 @@ struct SavedSearch: Identifiable, Codable {
     @Published var error = ""
     @Published var loading = false
     @Published var query = "" { didSet { shownCache = nil; selection = [] } }
-    @Published var filter = "" { didSet { shownCache = nil; selection = [] } }
+    @Published var filter = "" { didSet { shownCache = nil; columnsCache = nil; selection = [] } }
     @Published var searchAllRoots = false
     @Published var savedSearchRoots: [URL]?
     var searchRoots: [URL] { savedSearchRoots ?? (searchAllRoots ? AppPreferences.shared.searchRoots : [url]) }
-    @Published var sortKey = "Name" { didSet { shownCache = nil } }
-    @Published var ascending = true { didSet { shownCache = nil } }
+    @Published var sortKey = "Name" { didSet { shownCache = nil; columnsCache = nil } }
+    @Published var ascending = true { didSet { shownCache = nil; columnsCache = nil } }
     @Published var columnFolders: [URL] = []
-    @Published var columnEntries: [[FileEntry]] = []
+    @Published var columnEntries: [[FileEntry]] = [] { didSet { columnsCache = nil } }
+    @Published private(set) var volumes: [URL] = []
+    @Published private(set) var availableSpace = ""
     let search = SearchService(preferences: .shared)
     private var generation = UUID()
     private var watcher: DispatchSourceFileSystemObject?
     private var reloadTimer: Timer?
-    private var loadTask: Task<Result<[[FileEntry]], Error>, Never>?
+    private var loadTask: Task<(Result<[[FileEntry]], Error>, [URL], String), Never>?
     private var columnToken = UUID()
     private var searchTimer: Timer?
     private var searchObservation: AnyCancellable?
@@ -233,7 +235,15 @@ struct SavedSearch: Identifiable, Codable {
     private var selectionCursor: String?
     // Reveal the moving end of a keyboard range, not its stationary anchor.
     var selectionToReveal: String? { selectionCursor ?? (selection.count == 1 ? selection.first : nil) }
-    var selected: [URL] { selection.sorted().map { URL(fileURLWithPath: $0) } }
+    var selected: [URL] {
+        guard !selection.isEmpty else { return [] }
+        var remaining = selection
+        var result: [URL] = []
+        result.reserveCapacity(selection.count)
+        for entry in displayed where remaining.remove(entry.id) != nil { result.append(entry.url) }
+        for path in remaining.sorted() { result.append(URL(fileURLWithPath: path)) }
+        return result
+    }
     /// Sorted once per change of entries, results, filter or sort order, not on every redraw.
     private var shownCache: (foldersFirst: Bool, value: [FileEntry])?
     var shown: [FileEntry] {
@@ -241,6 +251,14 @@ struct SavedSearch: Identifiable, Codable {
         if let cache = shownCache, cache.foldersFirst == foldersFirst { return cache.value }
         let value = sorted(query.isEmpty ? entries : search.results)
         shownCache = (foldersFirst, value)
+        return value
+    }
+    private var columnsCache: (foldersFirst: Bool, value: [[FileEntry]])?
+    var shownColumns: [[FileEntry]] {
+        let foldersFirst = AppPreferences.shared.foldersFirst
+        if let cache = columnsCache, cache.foldersFirst == foldersFirst { return cache.value }
+        let value = columnEntries.map { sorted($0) }
+        columnsCache = (foldersFirst, value)
         return value
     }
     /// What the user sees, in order: grouped in List and Icons, so keyboard and shift-click follow the screen.
@@ -264,10 +282,10 @@ struct SavedSearch: Identifiable, Codable {
     /// Finder-style column keys: ↑↓ within the selected item's column, → into a folder, ← back to its parent column.
     func moveInColumns(_ key: UInt16) -> Bool {
         guard let column = selectedColumn, let id = selection.first else {
-            guard [124, 125, 126].contains(key), let first = sorted(columnEntries.first ?? []).first else { return false }
+            guard [124, 125, 126].contains(key), let first = shownColumns.first?.first else { return false }
             chooseColumn(first, at: 0); return true
         }
-        let items = sorted(columnEntries[column])
+        let items = shownColumns[column]
         guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
         switch key {
         case 125, 126: chooseColumn(items[min(max(index + (key == 125 ? 1 : -1), 0), items.count - 1)], at: column)
@@ -288,7 +306,7 @@ struct SavedSearch: Identifiable, Codable {
     func typeSelectInColumns(_ prefix: String) {
         let column = selectedColumn ?? 0
         guard columnEntries.indices.contains(column),
-              let match = sorted(columnEntries[column]).first(where: { $0.name.lowercased().hasPrefix(prefix.lowercased()) }) else { return }
+              let match = shownColumns[column].first(where: { $0.name.lowercased().hasPrefix(prefix.lowercased()) }) else { return }
         chooseColumn(match, at: column)
     }
     /// Lists a folder. An item that vanishes or can't be read between listing and reading is left out
@@ -296,7 +314,7 @@ struct SavedSearch: Identifiable, Codable {
     nonisolated static func listing(_ folder: URL, hidden: Bool) throws -> [FileEntry] {
         try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: FileEntry.resourceKeys, options: hidden ? [] : [.skipsHiddenFiles])
             // FinderPlus's own undo storage is not the user's content, even with hidden files shown.
-            .filter { !($0.lastPathComponent.hasPrefix(".FinderPlus-") && UUID(uuidString: String($0.lastPathComponent.dropFirst(12))) != nil) }
+            .filter { !isUndoStorageName($0.lastPathComponent) }
             .compactMap { try Task.checkCancellation(); return try? FileEntry(url: $0) }
     }
     func sorted(_ values: [FileEntry]) -> [FileEntry] {
@@ -352,20 +370,26 @@ struct SavedSearch: Identifiable, Codable {
         loading = true; slowLoad = false; error = ""
         if open.count == 1 { columnFolders = [folder]; columnEntries = []; columnToken = UUID() }
         loadTask?.cancel()
-        let work = Task.detached(priority: .userInitiated) { () -> Result<[[FileEntry]], Error> in
-            Result {
+        let work = Task.detached(priority: .userInitiated) { () -> (Result<[[FileEntry]], Error>, [URL], String) in
+            let volumes = (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? [])
+                .filter { $0.path != "/" && !pathIsWithin($0.path, "/System") }
+            let capacity = try? URL(fileURLWithPath: folder.path).resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+            let availableSpace = capacity.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) + " available" } ?? ""
+            let result = Result {
                 var lists = [try BrowserPane.listing(folder, hidden: hidden)]
                 // A column whose folder was moved or deleted closes, with every column after it.
                 for column in open.dropFirst() { guard let list = try? BrowserPane.listing(column, hidden: hidden) else { break }; lists.append(list) }
                 return lists
             }
+            return (result, volumes, availableSpace)
         }
         loadTask = work
         // A privacy prompt or a hung network disk blocks listing with no error; say so instead of spinning silently.
         Task { try? await Task.sleep(for: .seconds(3)); if generation == token && loading { slowLoad = true } }
         Task {
-            let result = await work.value
+            let (result, volumes, availableSpace) = await work.value
             guard generation == token else { return }
+            self.volumes = volumes; self.availableSpace = availableSpace
             switch result {
             case .success(let lists):
                 entries = lists[0]
@@ -441,11 +465,13 @@ struct SavedSearch: Identifiable, Codable {
         let token = UUID(); columnToken = token
         // The folder's column is already open (← back to it, or → right after it loaded): keep it, don't list it again.
         if entry.isDirectory, columnFolders.indices.contains(index + 1), columnEntries.indices.contains(index + 1), columnFolders[index + 1] == entry.url {
-            columnFolders = Array(columnFolders.prefix(index + 2)); columnEntries = Array(columnEntries.prefix(index + 2))
-            if selectFirst, let first = sorted(columnEntries[index + 1]).first { chooseColumn(first, at: index + 1) }
+            if columnFolders.count > index + 2 { columnFolders = Array(columnFolders.prefix(index + 2)) }
+            if columnEntries.count > index + 2 { columnEntries = Array(columnEntries.prefix(index + 2)) }
+            if selectFirst, let first = shownColumns[index + 1].first { chooseColumn(first, at: index + 1) }
             return
         }
-        columnFolders = Array(columnFolders.prefix(index + 1)); columnEntries = Array(columnEntries.prefix(index + 1))
+        if columnFolders.count > index + 1 { columnFolders = Array(columnFolders.prefix(index + 1)) }
+        if columnEntries.count > index + 1 { columnEntries = Array(columnEntries.prefix(index + 1)) }
         guard entry.isDirectory else { return }
         let folder = entry.url, hidden = AppPreferences.shared.showHidden
         Task {
@@ -456,7 +482,7 @@ struct SavedSearch: Identifiable, Codable {
             switch result {
             case .success(let files):
                 columnFolders.append(folder); columnEntries.append(files)
-                if selectFirst, let first = sorted(files).first { chooseColumn(first, at: index + 1) }
+                if selectFirst, let first = shownColumns[index + 1].first { chooseColumn(first, at: index + 1) }
             case .failure(let failure): error = failure.localizedDescription
             }
         }
@@ -469,7 +495,7 @@ struct SavedSearch: Identifiable, Codable {
         let path = root.resolvingSymlinksInPath().standardizedFileURL.path
         return AppPreferences.shared.searchRoots.contains { approved in
             let base = approved.resolvingSymlinksInPath().standardizedFileURL.path
-            return path == base || path.hasPrefix(base == "/" ? "/" : base + "/")
+            return pathIsWithin(path, base)
         }
     }
 }
