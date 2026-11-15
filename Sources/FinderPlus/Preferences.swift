@@ -96,7 +96,9 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Section("Nearby Share") {
                     Toggle("Send and receive files with nearby Macs", isOn: $preferences.nearbyEnabled)
-                    Text("While on, this Mac is visible to other FinderPlus Macs on the same network and can receive requests you must accept. Transfers are not encrypted and sender names are not verified; leave this off on public networks.")
+                    Button("Show Invitation Key…") { NearbyShareService.shared.showInvitation() }
+                        .disabled(!preferences.nearbyEnabled)
+                    Text("While on, this Mac is visible on your local network. Give your session invitation privately to a sender to authenticate and encrypt the connection; you must still accept each transfer. Names are not verified. Turning sharing off invalidates the key.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }.formStyle(.grouped).tabItem { Label("General", systemImage: "gearshape") }

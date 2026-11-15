@@ -9,6 +9,8 @@ import Combine
         let delegate = AppDelegate()
         AppDelegate.shared = delegate
         app.delegate = delegate
+        // Direct CLI launches must not wait for Launch Services to finish launching the self-check.
+        if CommandLine.arguments.contains("--self-check") { app.finishLaunching() }
         app.run()
     }
 }
@@ -39,7 +41,14 @@ import Combine
     var commandTitles: [String] { commands.keys.sorted() }
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--self-check") {
+            setbuf(stdout, nil)
             Task {
+                let deadline = Task {
+                    try await Task.sleep(for: .seconds(180))
+                    fputs("FinderPlus self-check FAILED: exceeded three-minute deadline\n", stderr)
+                    exit(1)
+                }
+                defer { deadline.cancel() }
                 do {
                     try BrowserSelfCheck.run()
                     try await BrowserSelfCheck.columns()

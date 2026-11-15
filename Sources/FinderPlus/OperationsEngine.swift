@@ -7,6 +7,66 @@ enum OperationFailure: LocalizedError {
     var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
 }
 
+/// Pins the directory used by a rename; an absolute path check alone cannot do that.
+private struct OperationParent {
+    let descriptor: Int32
+    let identity: String
+
+    init(of item: URL, expected: String? = nil) throws {
+        let name = item.lastPathComponent
+        guard item.isFileURL, item.path.hasPrefix("/"), !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+            throw OperationFailure.message("A file operation requires a named item below a directory: \(item.path)")
+        }
+        let parent = item.deletingLastPathComponent().resolvingSymlinksInPath()
+        let fd = open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            close(fd)
+            throw error
+        }
+        let identity = "\(parent.path):\(UInt32(bitPattern: info.st_dev)):\(info.st_ino)"
+        guard expected == nil || expected == identity else {
+            close(fd)
+            throw OperationFailure.message("A parent directory moved or changed. Restore its original location before retrying: \(item.path)")
+        }
+        self.descriptor = fd
+        self.identity = identity
+    }
+
+    func validate(_ item: URL) throws {
+        let current = try OperationParent(of: item, expected: identity)
+        close(current.descriptor)
+    }
+
+    func leaf(_ item: URL) throws -> stat {
+        var info = stat()
+        guard fstatat(descriptor, item.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return info
+    }
+
+    func validate(_ item: URL, unchanged before: stat) throws {
+        let now = try leaf(item)
+        // macOS can update Trash security attributes asynchronously; ctime is not a content-change signal.
+        guard before.st_dev == now.st_dev, before.st_ino == now.st_ino, before.st_mode == now.st_mode,
+              before.st_size == now.st_size,
+              before.st_mtimespec.tv_sec == now.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == now.st_mtimespec.tv_nsec else {
+            throw OperationFailure.message("File changed during validation; no move was attempted: \(item.path)")
+        }
+    }
+
+    func rename(_ source: URL, to destination: URL, parent: OperationParent) throws {
+        // No atomic source-inode comparison exists here; apply() detects swaps afterward and retains recovery.
+        // No path-based or cross-volume fallback: EXCL must hold at the actual rename boundary.
+        guard renameatx_np(descriptor, source.lastPathComponent, parent.descriptor, destination.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+}
+
 /// Every folder above `path`: "/a/b/c" → ["/", "/a", "/a/b"], "a/b" → ["a"]. Checking these against a
 /// Set finds nested items in O(n·depth) instead of comparing every pair.
 func ancestorPaths(_ path: String) -> [String] {
@@ -60,7 +120,7 @@ struct OperationMove: Codable, Equatable {
     var trashBookmark: Data? = nil
     var fromParent: String
     var toParent: String
-    /// Every step is a rename, so a metadata fingerprint proves "unchanged" without reading contents.
+    /// Metadata fingerprints detect observed edits; they cannot lock out concurrent writers.
     /// nil: an older journal entry fingerprinted with contents.
     var metadataOnly: Bool? = nil
 }
@@ -405,9 +465,9 @@ actor OperationsEngine {
     }
 
     private func parentIdentity(_ url: URL) throws -> String {
-        let parent = url.deletingLastPathComponent().resolvingSymlinksInPath()
-        let attributes = try fm.attributesOfItem(atPath: parent.path)
-        return parent.path + ":" + String(describing: attributes[.systemNumber] ?? "") + ":" + String(describing: attributes[.systemFileNumber] ?? "")
+        let parent = try OperationParent(of: url)
+        defer { close(parent.descriptor) }
+        return parent.identity
     }
 
     static func validName(_ name: String) throws {
@@ -503,15 +563,21 @@ actor OperationsEngine {
         try local(parent)
         guard try kind(parent) == .typeDirectory else { throw OperationFailure.message("Destination is not a directory: \(parent.path)") }
         let root = parent.appendingPathComponent(".FinderPlus-" + UUID().uuidString, isDirectory: true)
+        let heldParent = try OperationParent(of: root)
+        defer { close(heldParent.descriptor) }
         guard !exists(root) else { throw OperationFailure.message("Staging path already exists.") }
         journal.records[record].artifacts.append(root.path)
         ownedArtifactNames.insert(root.lastPathComponent)
         try persist()
-        try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        guard let identity = try OperationSnapshot.capture(root) else { throw OperationFailure.message("Cannot identify new staging storage.") }
+        try heldParent.validate(root)
+        guard mkdirat(heldParent.descriptor, root.lastPathComponent, 0o700) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let identity = try heldParent.leaf(root)
         if journal.storage == nil { journal.storage = [] }
-        journal.storage!.append(OperationStorage(path: root.path, device: identity.device, inode: identity.inode, owner: getuid(), parent: try parentIdentity(root)))
+        journal.storage!.append(OperationStorage(path: root.path, device: UInt64(UInt32(bitPattern: identity.st_dev)), inode: identity.st_ino, owner: getuid(), parent: heldParent.identity))
         try persist()
+        try heldParent.validate(root)
         return root.appendingPathComponent("item")
     }
 
@@ -570,15 +636,24 @@ actor OperationsEngine {
                     continue // Changed or unsealed storage is never eligible for automatic removal.
                 }
                 guard let index = journal.storage?.firstIndex(where: { $0.path == entry.path }) else { continue }
+                let heldParent = try OperationParent(of: url, expected: entry.parent)
+                defer { close(heldParent.descriptor) }
                 journal.storage![index].removing = true
                 try persist()
+                try heldParent.validate(url)
                 guard try OperationSnapshot.capture(url) == identity else {
                     throw OperationFailure.message("Staging storage changed before empty-folder cleanup: \(entry.path)")
                 }
-                guard rmdir(entry.path) == 0 else {
+                guard unlinkat(heldParent.descriptor, url.lastPathComponent, AT_REMOVEDIR) == 0 else {
                     throw OperationFailure.message("Cannot remove empty staging folder: \(entry.path): \(String(cString: strerror(errno)))")
                 }
-            } else if entry.removing != true { continue }
+                try heldParent.validate(url)
+            } else {
+                guard entry.removing == true else { continue }
+                guard try parentIdentity(url) == entry.parent else {
+                    throw OperationFailure.message("Storage parent changed during cleanup; journal retained: \(entry.path)")
+                }
+            }
             for owner in journal.records.indices where journal.records[owner].artifacts.contains(entry.path) {
                 if journal.records[owner].releasedStorage == nil { journal.records[owner].releasedStorage = [:] }
                 journal.records[owner].releasedStorage![entry.path] = entry.parent
@@ -630,27 +705,24 @@ actor OperationsEngine {
         guard copyfile(source.path, destination.path, nil, flags) == 0 else { throw OperationFailure.message("Cannot preserve metadata for \(source.path): \(String(cString: strerror(errno)))") }
     }
 
-    /// `fingerprinted`: the caller hashed the source a moment ago, so skip hashing it again.
-    private func apply(_ record: Int, _ index: Int, forward: Bool, control: OperationControl, fingerprinted: Bool = false) async throws {
+    /// Initial moves reuse the fingerprint and leaf metadata captured together by move().
+    private func apply(_ record: Int, _ index: Int, forward: Bool, control: OperationControl, fingerprinted: stat? = nil) async throws {
         try await control.checkpoint()
         var step = journal.records[record].moves[index]
         guard step.applied != forward else { return }
         let source = URL(fileURLWithPath: forward ? step.from : step.to)
-        guard try parentIdentity(source) == (forward ? step.fromParent : step.toParent) else {
-            throw OperationFailure.message("A parent directory moved or changed. Restore its original location before retrying: \(source.path)")
-        }
-        guard exists(source) else { throw OperationFailure.message("File no longer exists: \(source.path)") }
-        if !fingerprinted {
+        let sourceParent = try OperationParent(of: source, expected: forward ? step.fromParent : step.toParent)
+        defer { close(sourceParent.descriptor) }
+        let before = try fingerprinted ?? sourceParent.leaf(source)
+        if fingerprinted == nil {
             guard try await signature(source, control: control, contents: step.metadataOnly != true) == step.signature else { throw OperationFailure.message("File changed since this operation; refusing to overwrite it: \(source.path)") }
         }
         try restoreStorage(for: forward ? step.to : step.from, record: record)
         step = journal.records[record].moves[index]
         let destination = URL(fileURLWithPath: forward ? step.to : step.from)
-        if !(forward && step.trashBookmark != nil) {
-            guard try parentIdentity(destination) == (forward ? step.toParent : step.fromParent) else {
-                throw OperationFailure.message("A parent directory moved or changed. Restore its original location before retrying: \(destination.path)")
-            }
-        }
+        let nativeTrash = forward && step.trashBookmark != nil
+        let destinationParent = try OperationParent(of: destination, expected: nativeTrash ? nil : (forward ? step.toParent : step.fromParent))
+        defer { close(destinationParent.descriptor) }
         guard !exists(destination) else { throw OperationFailure.message("Refusing to overwrite or recover changed paths: \(source.path) → \(destination.path)") }
         for entry in journal.storage ?? [] where entry.signature != nil && entry.trashedAt == nil {
             if pathIsWithin(source.path, entry.path) || pathIsWithin(destination.path, entry.path) {
@@ -660,14 +732,46 @@ actor OperationsEngine {
         journal.records[record].pending = index
         journal.records[record].pendingForward = forward
         try persist()
-        if forward && step.trashBookmark != nil {
+        do {
+            try sourceParent.validate(source)
+            try destinationParent.validate(destination)
+            try sourceParent.validate(source, unchanged: before)
+        } catch {
+            journal.records[record].pending = nil // No filesystem mutation has been attempted.
+            try persist()
+            throw error
+        }
+        if nativeTrash {
+            // Native Trash preserves system metadata/bookmarks but has no descriptor-relative API.
             var result: NSURL?
             try fm.trashItem(at: source, resultingItemURL: &result)
             guard let result else { throw OperationFailure.message("Trash did not return a recoverable file location.") }
             step.to = (result as URL).path
             step.toParent = try parentIdentity(result as URL)
+            journal.records[record].moves[index] = step
+            try persist() // Retain the observed Trash location even if the identity check below refuses it.
         } else {
-            try fm.moveItem(at: source, to: destination)
+            do { try sourceParent.rename(source, to: destination, parent: destinationParent) }
+            catch let error as POSIXError {
+                if error.code == .EEXIST {
+                    try sourceParent.validate(source)
+                    try destinationParent.validate(destination)
+                    try sourceParent.validate(source, unchanged: before)
+                    journal.records[record].pending = nil
+                    try persist()
+                } // Other syscall errors retain pending evidence until reconciliation proves the outcome.
+                throw error
+            }
+            // Keep a pending recovery record if the original paths stopped naming the pinned parents.
+            try sourceParent.validate(source)
+            try destinationParent.validate(destination)
+        }
+        let moved = URL(fileURLWithPath: forward ? step.to : step.from)
+        let movedParent = nativeTrash ? try OperationParent(of: moved, expected: step.toParent) : destinationParent
+        defer { if nativeTrash { close(movedParent.descriptor) } }
+        let after = try movedParent.leaf(moved)
+        guard after.st_dev == before.st_dev, after.st_ino == before.st_ino else {
+            throw OperationFailure.message("Source identity changed at the move boundary. Journal retained for manual recovery: \(moved.path)")
         }
         step.applied = forward
         try storageMoved(from: source, to: URL(fileURLWithPath: forward ? step.to : step.from))
@@ -681,12 +785,18 @@ actor OperationsEngine {
             let retained = journal.records.flatMap(\.artifacts).contains { pathIsWithin($0, source.path) && exists(URL(fileURLWithPath: $0)) }
             guard !retained else { throw OperationFailure.message("This folder contains retained FinderPlus undo storage. Move its contents instead, or leave the folder in place while this undo history is needed: \(source.path)") }
         }
+        let sourceParent = try OperationParent(of: source)
+        defer { close(sourceParent.descriptor) }
+        let destinationParent = try parentIdentity(destination)
+        let before = try sourceParent.leaf(source)
         let fingerprint = try await signature(source, control: control, contents: false)
-        var step = OperationMove(from: source.path, to: destination.path, signature: fingerprint, fromParent: try parentIdentity(source), toParent: try parentIdentity(destination), metadataOnly: true)
+        try sourceParent.validate(source)
+        try sourceParent.validate(source, unchanged: before)
+        var step = OperationMove(from: source.path, to: destination.path, signature: fingerprint, fromParent: sourceParent.identity, toParent: destinationParent, metadataOnly: true)
         if trash { step.trashBookmark = try source.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) }
         journal.records[record].moves.append(step)
         try persist()
-        try await apply(record, journal.records[record].moves.count - 1, forward: true, control: control, fingerprinted: true)
+        try await apply(record, journal.records[record].moves.count - 1, forward: true, control: control, fingerprinted: before)
     }
 
     private func unique(_ destination: URL) -> URL {
@@ -927,9 +1037,14 @@ actor OperationsEngine {
         for root in roots {
             guard let index = journal.storage?.firstIndex(where: { $0.path == root.path }) else { throw OperationFailure.message("History storage changed unexpectedly.") }
             let url = URL(fileURLWithPath: root.path)
+            let heldParent = try OperationParent(of: url, expected: root.parent)
+            defer { close(heldParent.descriptor) }
+            let before = try heldParent.leaf(url)
             try await validateStorage(root, at: url, checkParent: true, control: finish)
             journal.storage![index].pendingTrash = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
             try persist()
+            try heldParent.validate(url)
+            try heldParent.validate(url, unchanged: before)
             var result: NSURL?
             try fm.trashItem(at: url, resultingItemURL: &result)
             guard let result else { throw OperationFailure.message("Trash returned no storage location. Journal was retained for recovery.") }
@@ -992,7 +1107,7 @@ actor OperationsEngine {
         var step = journal.records[record].moves[index]
         let forward = journal.records[record].pendingForward
         let source = URL(fileURLWithPath: forward ? step.from : step.to)
-        if forward, let data = step.trashBookmark, !exists(source) {
+        if forward, let data = step.trashBookmark, !exists(source), !exists(URL(fileURLWithPath: step.to)) {
             var stale = false
             let resolved = try URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale)
             guard resolved.path != source.path, exists(resolved) else { throw OperationFailure.message("Cannot resolve the interrupted Trash item. Restore it manually in Finder before retrying.") }
@@ -1000,13 +1115,19 @@ actor OperationsEngine {
             step.toParent = try parentIdentity(resolved)
         }
         let destination = URL(fileURLWithPath: forward ? step.to : step.from)
+        let sourceParent = try OperationParent(of: source, expected: forward ? step.fromParent : step.toParent)
+        defer { close(sourceParent.descriptor) }
+        let destinationParent = try OperationParent(of: destination, expected: forward ? step.toParent : step.fromParent)
+        defer { close(destinationParent.descriptor) }
         let contents = step.metadataOnly != true
         if exists(source), !exists(destination), try await signature(source, control: control, contents: contents) == step.signature {
             step.applied = !forward
         } else if !exists(source), exists(destination), try await signature(destination, control: control, contents: contents) == step.signature {
             step.applied = forward
-            try storageMoved(from: source, to: destination)
         } else { throw OperationFailure.message("Interrupted step has changed or ambiguous files. No recovery changes were made to this step.") }
+        try sourceParent.validate(source)
+        try destinationParent.validate(destination)
+        if step.applied == forward { try storageMoved(from: source, to: destination) }
         journal.records[record].moves[index] = step
         journal.records[record].pending = nil
         try persist()
@@ -1023,6 +1144,17 @@ actor OperationsEngine {
         journal.records[record].state = finalState
         journal.records[record].error = nil
         try persist()
+    }
+
+    private func historyFailed(_ record: Int, previouslyApplied: Int, error: Error) async {
+        try? await reconcilePending(record, control: OperationControl())
+        if journal.records[record].pending == nil && journal.records[record].moves.reduce(0, { $0 + ($1.applied ? 1 : 0) }) == previouslyApplied {
+            journal.records[record].state = "superseded"
+            try? await sealStorage()
+            try? await cleanupEmptyStorage(record)
+        }
+        journal.records[record].error = error.localizedDescription
+        try? persist()
     }
 
     func execute(_ request: OperationRequest, id: UUID, title: String, control: OperationControl, review: Review, progress: Progress) async throws {
@@ -1074,28 +1206,24 @@ actor OperationsEngine {
             journal.records[index].state = "undoing"; try persist()
             do { try await rollback(index, finalState: "undone") }
             catch {
-                let failure = error
-                try? await reconcilePending(index, control: OperationControl())
-                if journal.records[index].pending == nil && journal.records[index].moves.reduce(0, { $0 + ($1.applied ? 1 : 0) }) == applied {
-                    journal.records[index].state = "superseded"
-                    try? await sealStorage()
-                    try? await cleanupEmptyStorage(index)
-                }
-                journal.records[index].error = failure.localizedDescription
-                try? persist()
-                throw failure
+                await historyFailed(index, previouslyApplied: applied, error: error)
+                throw error
             }
             return
         }
         if case .redo = request {
             guard let index = journal.records.firstIndex(where: { $0.state == "undone" }) else { return }
+            let applied = journal.records[index].moves.reduce(0) { $0 + ($1.applied ? 1 : 0) }
             journal.records[index].state = "redoing"; try persist()
             do {
                 for step in journal.records[index].moves.indices { try await apply(index, step, forward: true, control: control) }
                 try await sealStorage()
                 try await cleanupEmptyStorage(index)
                 journal.records[index].state = "committed"; try persist()
-            } catch { journal.records[index].error = error.localizedDescription; try? persist(); throw error }
+            } catch {
+                await historyFailed(index, previouslyApplied: applied, error: error)
+                throw error
+            }
             return
         }
         let userPaths: [URL]
@@ -1294,6 +1422,82 @@ actor OperationsEngine {
         try await execute(.rename([]), id: UUID(), title: "Preserve replaced empty storage", control: control, review: review, progress: progress)
         guard exists(staged), exists(saved), journal.records[record].artifacts == [staged.path] else {
             throw OperationFailure.message("Operations self-check: replaced empty storage was removed")
+        }
+    }
+
+    /// Force races between validation and the syscall, entirely inside the temporary self-check root.
+    func selfCheckMoveBoundaries(in root: URL) async throws {
+        let fixture = root.appendingPathComponent("move-boundaries")
+        let sourceDirectory = fixture.appendingPathComponent("source")
+        let destinationDirectory = fixture.appendingPathComponent("destination")
+        try fm.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: false)
+        let source = sourceDirectory.appendingPathComponent("item"), destination = destinationDirectory.appendingPathComponent("item")
+        let original = Data("original fixture".utf8), external = Data("external fixture".utf8)
+        try original.write(to: source)
+        let sourceParent = try OperationParent(of: source), destinationParent = try OperationParent(of: destination)
+        defer { close(sourceParent.descriptor); close(destinationParent.descriptor) }
+        let control = OperationControl()
+        let step = OperationMove(from: source.path, to: destination.path,
+                                 signature: try await signature(source, control: control, contents: false),
+                                 fromParent: sourceParent.identity, toParent: destinationParent.identity, metadataOnly: true)
+        try sourceParent.validate(source)
+        try destinationParent.validate(destination)
+        // The destination appears only after validation: the syscall must refuse without clobbering it.
+        try external.write(to: destination)
+        var collisionRefused = false
+        do { try sourceParent.rename(source, to: destination, parent: destinationParent) }
+        catch let error as POSIXError { collisionRefused = error.code == .EEXIST }
+        guard collisionRefused, try Data(contentsOf: source) == original, try Data(contentsOf: destination) == external else {
+            throw OperationFailure.message("Operations self-check: exclusive rename overwrote a newly appeared destination")
+        }
+        try fm.removeItem(at: destination)
+        let savedSource = fixture.appendingPathComponent("saved-source"), savedDestination = fixture.appendingPathComponent("saved-destination")
+        let foreignSource = fixture.appendingPathComponent("foreign-source"), foreignDestination = fixture.appendingPathComponent("foreign-destination")
+        try fm.createDirectory(at: foreignSource, withIntermediateDirectories: false)
+        try fm.createDirectory(at: foreignDestination, withIntermediateDirectories: false)
+        try external.write(to: foreignSource.appendingPathComponent("item"))
+        try external.write(to: foreignDestination.appendingPathComponent("item"))
+        journal.records.append(OperationRecord(id: UUID(), title: "Pinned-parent crash fixture", moves: [step], pending: 0))
+        let record = journal.records.count - 1
+        try persist()
+        try sourceParent.validate(source)
+        try destinationParent.validate(destination)
+        // Replace both parents after the last check. Held descriptors still name the original directories.
+        try fm.moveItem(at: sourceDirectory, to: savedSource)
+        try fm.moveItem(at: destinationDirectory, to: savedDestination)
+        try fm.createSymbolicLink(at: sourceDirectory, withDestinationURL: foreignSource)
+        try fm.createSymbolicLink(at: destinationDirectory, withDestinationURL: foreignDestination)
+        var sourceRefused = false, destinationRefused = false
+        do { try sourceParent.validate(source) } catch { sourceRefused = true }
+        do { try destinationParent.validate(destination) } catch { destinationRefused = true }
+        try sourceParent.rename(source, to: destination, parent: destinationParent)
+        var recoveryRefused = false
+        do { try await reconcilePending(record, control: control) } catch { recoveryRefused = true }
+        journal.records[record].state = "redoing"
+        await historyFailed(record, previouslyApplied: 0, error: OperationFailure.message("Fixture parent replacement"))
+        guard sourceRefused, destinationRefused, recoveryRefused, journal.records[record].pending == 0,
+              journal.records[record].state == "redoing",
+              try Data(contentsOf: source) == external, try Data(contentsOf: destination) == external,
+              !exists(savedSource.appendingPathComponent("item")),
+              try Data(contentsOf: savedDestination.appendingPathComponent("item")) == original else {
+            throw OperationFailure.message("Operations self-check: parent replacement redirected a rename or erased pending recovery")
+        }
+        try fm.removeItem(at: sourceDirectory)
+        try fm.removeItem(at: destinationDirectory)
+        try fm.moveItem(at: savedSource, to: sourceDirectory)
+        try fm.moveItem(at: savedDestination, to: destinationDirectory)
+        // A known Trash result must be reconciled directly, not replaced by a stale bookmark target.
+        journal.records[record].moves[0].trashBookmark = Data([1])
+        try await reconcilePending(record, control: control)
+        guard journal.records[record].pending == nil, journal.records[record].moves[0].applied else {
+            throw OperationFailure.message("Operations self-check: restored parents and a known Trash result did not reconcile a completed rename")
+        }
+        try await rollback(record, finalState: "cancelled")
+        guard try Data(contentsOf: source) == original, !exists(destination),
+              try Data(contentsOf: foreignSource.appendingPathComponent("item")) == external,
+              try Data(contentsOf: foreignDestination.appendingPathComponent("item")) == external else {
+            throw OperationFailure.message("Operations self-check: pinned-parent recovery changed unrelated fixture data")
         }
     }
 }

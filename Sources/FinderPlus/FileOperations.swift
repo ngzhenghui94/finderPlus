@@ -620,6 +620,61 @@ final class FileOperations: ObservableObject {
         try await partialEngine.execute(.recover(partialID), id: UUID(), title: "Recover partial Undo", control: OperationControl(), review: keep, progress: progress)
         let recoveredStatus = await partialEngine.status()
         try require(recoveredStatus.2.isEmpty && (try Data(contentsOf: first)) == Data("first".utf8), "partial undo remains recoverable")
+        for sourceChanged in [true, false] {
+            let parent = root.appendingPathComponent("refused-redo-\(sourceChanged)")
+            try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+            let original = parent.appendingPathComponent("before"), target = parent.appendingPathComponent("after")
+            try Data("original".utf8).write(to: original)
+            let ledgerDirectory = root.appendingPathComponent("refused-redo-journal-\(sourceChanged)")
+            let redo = OperationsEngine(directory: ledgerDirectory)
+            func redoRequest(_ request: OperationRequest) async throws {
+                try await redo.execute(request, id: UUID(), title: "Refused Redo fixture", control: OperationControl(), review: keep, progress: progress)
+            }
+            try await redoRequest(.rename([(original, "after")]))
+            try await redoRequest(.undo)
+            try Data("external change".utf8).write(to: sourceChanged ? original : target)
+            var refused = false
+            do { try await redoRequest(.redo) } catch { refused = true }
+            let status = await redo.status()
+            let ledger = try JSONDecoder().decode(OperationJournal.self, from: Data(contentsOf: ledgerDirectory.appendingPathComponent("operations.json")))
+            try require(refused && status.2.isEmpty && !status.1 && ledger.records[0].state == "superseded" &&
+                        ledger.records[0].pending == nil && ledger.records[0].error != nil && !ledger.records[0].moves[0].applied,
+                        "untouched redo refusal supersedes history without a recovery blocker")
+            try require(try Data(contentsOf: sourceChanged ? original : target) == Data("external change".utf8),
+                        "refused redo preserves the changed source or colliding destination")
+            try require(sourceChanged ? !fm.fileExists(atPath: target.path) : (try Data(contentsOf: original)) == Data("original".utf8),
+                        "refused redo does not move its source")
+            try await redoRequest(.folder(parent, "following-operation"))
+            try require(fm.fileExists(atPath: parent.appendingPathComponent("following-operation").path), "new operation succeeds after refused redo")
+        }
+        let partialRedoParent = root.appendingPathComponent("partial-redo")
+        try fm.createDirectory(at: partialRedoParent, withIntermediateDirectories: false)
+        let redoFirst = partialRedoParent.appendingPathComponent("first"), redoSecond = partialRedoParent.appendingPathComponent("second")
+        let redoFirstMoved = partialRedoParent.appendingPathComponent("first-moved"), redoSecondMoved = partialRedoParent.appendingPathComponent("second-moved")
+        try Data("first".utf8).write(to: redoFirst)
+        try Data("second".utf8).write(to: redoSecond)
+        let partialRedo = OperationsEngine(directory: root.appendingPathComponent("partial-redo-journal"))
+        let partialRedoID = UUID()
+        try await partialRedo.execute(.rename([(redoFirst, "first-moved"), (redoSecond, "second-moved")]), id: partialRedoID, title: "Partial Redo fixture", control: OperationControl(), review: keep, progress: progress)
+        try await partialRedo.execute(.undo, id: UUID(), title: "Undo for partial Redo", control: OperationControl(), review: keep, progress: progress)
+        try Data("occupied".utf8).write(to: redoSecondMoved)
+        var redoRefused = false
+        do { try await partialRedo.execute(.redo, id: UUID(), title: "Partial Redo", control: OperationControl(), review: keep, progress: progress) }
+        catch { redoRefused = true }
+        let partialRedoStatus = await partialRedo.status()
+        try require(redoRefused && partialRedoStatus.2.map(\.id) == [partialRedoID] &&
+                    fm.fileExists(atPath: redoFirstMoved.path) && fm.fileExists(atPath: redoSecond.path),
+                    "partial redo retains recovery after an earlier step moved")
+        var redoBlocked = false
+        do { try await partialRedo.execute(.folder(partialRedoParent, "blocked"), id: UUID(), title: "Blocked after partial Redo", control: OperationControl(), review: keep, progress: progress) }
+        catch { redoBlocked = true }
+        try require(redoBlocked && !fm.fileExists(atPath: partialRedoParent.appendingPathComponent("blocked").path), "partial redo blocks unrelated operations")
+        try await partialRedo.execute(.recover(partialRedoID), id: UUID(), title: "Recover partial Redo", control: OperationControl(), review: keep, progress: progress)
+        let recoveredRedo = await partialRedo.status()
+        try require(recoveredRedo.2.isEmpty && (try Data(contentsOf: redoFirst)) == Data("first".utf8) &&
+                    (try Data(contentsOf: redoSecondMoved)) == Data("occupied".utf8),
+                    "partial redo recovery reverses only its applied step and preserves the collision")
+        try await OperationsEngine(directory: root.appendingPathComponent("move-boundary-journal")).selfCheckMoveBoundaries(in: root)
         // Renames fingerprint metadata, not contents, yet Undo still refuses to move an edited file.
         let metadataEngine = OperationsEngine(directory: root.appendingPathComponent("metadata-journal"))
         let metadataFile = root.appendingPathComponent("metadata-before.txt")

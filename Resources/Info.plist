@@ -18,6 +18,6 @@
 <key>NSDownloadsFolderUsageDescription</key><string>Browse and manage your downloaded files.</string>
 <key>NSNetworkVolumesUsageDescription</key><string>Browse and manage network folders you choose.</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Browse and manage removable drives you choose.</string>
-<key>NSLocalNetworkUsageDescription</key><string>Find nearby Macs running FinderPlus and send files to them.</string>
-<key>NSBonjourServices</key><array><string>_finderplus-drop2._tcp</string></array>
+<key>NSLocalNetworkUsageDescription</key><string>Find nearby FinderPlus Macs and transfer files over encrypted connections authenticated with an invitation key.</string>
+<key>NSBonjourServices</key><array><string>_finderplus-v3._tcp</string></array>
 </dict></plist>
