@@ -126,6 +126,10 @@ import UniformTypeIdentifiers
         persist()
     }
     func nextPane(_ offset: Int) { let ids = layout.ids; let i = ids.firstIndex(of: activeID) ?? 0; activeID = ids[(i + offset + ids.count) % ids.count]; persist() }
+    func moveTab(_ offset: Int) {
+        guard let i = active.tabs.firstIndex(where: { $0.id == active.activeTab }), active.tabs.indices.contains(i + offset) else { return }
+        active.tabs.swapAt(i, i + offset); persist()
+    }
     func nextTab(_ offset: Int) { let tabs = active.tabs; let i = tabs.firstIndex(where: { $0.id == active.activeTab }) ?? 0; active.selectTab(tabs[(i + offset + tabs.count) % tabs.count].id) }
     func open(_ urls: [URL]? = nil) {
         for url in urls ?? active.selected {

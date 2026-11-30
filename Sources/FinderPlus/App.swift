@@ -51,6 +51,13 @@ import Combine
         if let w = active, NSApp.keyWindow === w.window, w.active.tabs.count > 1 { w.nextTab(offset) }
         else if offset > 0 { NSApp.keyWindow?.selectNextTab(nil) } else { NSApp.keyWindow?.selectPreviousTab(nil) }
     }
+    /// Same tab choice as switchTab: pane tabs when the pane has several, otherwise the window's tabs.
+    func shiftTab(_ offset: Int) {
+        if let w = active, NSApp.keyWindow === w.window, w.active.tabs.count > 1 { w.moveTab(offset); return }
+        guard let window = NSApp.keyWindow, let group = window.tabGroup, let i = group.windows.firstIndex(of: window),
+              group.windows.indices.contains(i + offset) else { return }
+        group.removeWindow(window); group.insertWindow(window, at: i + offset); window.makeKeyAndOrderFront(nil)
+    }
     var typedName = ""
     var lastTyped = Date.distantPast
     var active: Workspace? { workspaces.first { $0.window === NSApp.mainWindow } ?? (workspaces.contains(where: { $0 === lastBrowser }) ? lastBrowser : workspaces.last) }
@@ -170,6 +177,8 @@ import Combine
         case "Copy": editor.copy(nil)
         case "Paste": editor.paste(nil)
         case "Select All": editor.selectAll(nil)
+        case "Move Tab Left": editor.moveToLeftEndOfLineAndModifySelection(nil) // ⇧⌘← keeps its text meaning while typing
+        case "Move Tab Right": editor.moveToRightEndOfLineAndModifySelection(nil)
         case "Undo": if let manager = editor.undoManager, manager.canUndo { manager.undo() }
         case "Redo": if let manager = editor.undoManager, manager.canRedo { manager.redo() }
         default: return false
@@ -216,7 +225,7 @@ import Combine
         add(file, "Eject", "e") { self.active?.eject() }
         add(file, "Close Window", "w", [.command, .shift]) { NSApp.keyWindow?.performClose(nil) }
         add(file, "Reopen Last Closed Tab", "t", [.command, .shift]) { self.reopenClosed() }
-        add(file, "Close", "w") { if let w = self.active, NSApp.keyWindow === w.window, w.active.tabs.count > 1 { w.active.closeTab(w.active.activeTab) } else { NSApp.keyWindow?.performClose(nil) } }
+        add(file, "Close Tab", "w") { if let w = self.active, NSApp.keyWindow === w.window, w.active.tabs.count > 1 { w.active.closeTab(w.active.activeTab) } else { NSApp.keyWindow?.performClose(nil) } }
         let edit = menu("Edit")
         add(edit, "Undo", "z") { FileOperations.shared.undo() }
         add(edit, "Redo", "z", [.command, .shift]) { FileOperations.shared.redo() }
@@ -278,6 +287,8 @@ import Combine
         add(pane, "Toggle Shelf") { self.active?.shelfVisible.toggle() }; add(pane, "Add Selection to Shelf") { self.active?.addShelf() }
         let window = menu("Window"); NSApp.windowsMenu = window
         add(window, "Minimize", "m") { NSApp.keyWindow?.miniaturize(nil) }
+        add(window, "Move Tab Left", "\u{f702}", [.command, .shift]) { self.shiftTab(-1) }
+        add(window, "Move Tab Right", "\u{f703}", [.command, .shift]) { self.shiftTab(1) }
         add(window, "Save Workspace…") { self.active?.saveWorkspace() }
         add(window, "Open Workspace…") { self.active?.quickCommand = false; self.active?.showQuickOpen = true }
         add(window, "File Operations") { self.showOperations() }
@@ -351,7 +362,7 @@ struct HelpView: View {
         ("⌘1 – ⌘4", "Icons, List, Columns, Gallery"), ("⌘F", "Search"), ("⌃⌘P", "Quick Open (type > for commands)"),
         ("⇧⌘G", "Go to Folder"), ("⌘[  ⌘]", "Back, Forward"), ("⌃⌥⌘ arrow", "Split the pane"), ("⇧⌘Return", "Zoom the pane"),
         ("⌃⌘[  ⌃⌘]", "Previous, next pane"), ("⌃⇧⌘C  ⌃⇧⌘M", "Copy, move to the other pane"), ("⌘C  ⌘V  ⌥⌘V", "Copy, paste, move here"),
-        ("⌘T  ⇧⌘T  ⌘W  ⇧⌘W", "New tab, reopen closed tab, close tab, close window"), ("⌃Tab  ⌃⇧Tab  ⇧⌘]  ⇧⌘[", "Next, previous tab"),
+        ("⌘T  ⇧⌘T  ⌘W  ⇧⌘W", "New tab, reopen closed tab, close tab, close window"), ("⌃Tab  ⌃⇧Tab  ⇧⌘]  ⇧⌘[", "Next, previous tab"), ("⇧⌘←  ⇧⌘→", "Move the tab left, right"),
         ("⌘L", "Open Location (Go to Folder)"), ("⌘R", "Reload the folder"), ("⌘+  ⌘−  ⌘0", "Bigger, smaller, actual icon size"),
         ("Space", "Quick Look"), ("⌘I", "Get Info"), ("⌘Z", "Undo the last file operation"),
     ]
