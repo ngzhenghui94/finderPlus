@@ -110,7 +110,7 @@ import UniformTypeIdentifiers
         guard let tab = active.tabs.first(where: { $0.id == active.activeTab }) else { return }
         let pane = moveTab ? BrowserPane(snapshot: PaneSnapshot(id: UUID(), tabs: [tab], activeTab: tab.id)) : BrowserPane(url: active.url)
         if !moveTab { pane.mode = active.mode }
-        if moveTab && active.tabs.count > 1 { active.closeTab(active.activeTab) }
+        if moveTab && active.tabs.count > 1 { active.closeTab(active.activeTab, remember: false) }
         adopt(pane)
         layout = layout.splitting(activeID, with: pane.id, vertical: vertical, before: before)
         panes.append(pane); activeID = pane.id; zoomed = false; persist()

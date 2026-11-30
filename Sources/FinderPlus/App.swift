@@ -35,6 +35,22 @@ import Combine
     weak var lastBrowser: Workspace?
     var restoringWindows = false
     private var pendingOpen: [URL] = []
+    enum ClosedItem { case tab(BrowserTab), window(WorkspaceSnapshot) }
+    /// Newest last, for Reopen Last Closed Tab.
+    var closed: [ClosedItem] = []
+    func rememberClosed(_ item: ClosedItem) { closed.append(item); if closed.count > 20 { closed.removeFirst() } }
+    func reopenClosed() {
+        switch closed.popLast() {
+        case .tab(let tab)?: if let pane = active?.active { pane.tabs.append(tab); pane.selectTab(tab.id) } else { newWindow() }
+        case .window(let snapshot)?: newWindow(snapshot: snapshot)
+        case nil: NSSound.beep()
+        }
+    }
+    /// Pane tabs when the pane has several, like Close (⌘W); otherwise the window's tabs.
+    func switchTab(_ offset: Int) {
+        if let w = active, NSApp.keyWindow === w.window, w.active.tabs.count > 1 { w.nextTab(offset) }
+        else if offset > 0 { NSApp.keyWindow?.selectNextTab(nil) } else { NSApp.keyWindow?.selectPreviousTab(nil) }
+    }
     var typedName = ""
     var lastTyped = Date.distantPast
     var active: Workspace? { workspaces.first { $0.window === NSApp.mainWindow } ?? (workspaces.contains(where: { $0 === lastBrowser }) ? lastBrowser : workspaces.last) }
@@ -133,7 +149,10 @@ import Combine
     }
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
-        if let workspace = workspaces.first(where: { $0.window === window }) { workspace.persist(); workspaces.removeAll { $0 === workspace } }
+        if let workspace = workspaces.first(where: { $0.window === window }) {
+            if !restoringWindows { rememberClosed(.window(workspace.snapshot)) }
+            workspace.persist(); workspaces.removeAll { $0 === workspace }
+        }
         windows.removeAll { $0 === window }
     }
     func windowDidBecomeMain(_ notification: Notification) {
@@ -177,6 +196,7 @@ import Combine
         add(file, "New Window Tab", "t") { self.newWindow(tabbed: true) }
         add(file, "New Pane Tab", "t", [.command, .control, .option]) { self.active?.active.newTab() }
         add(file, "Open", "o") { self.active?.open() }
+        add(file, "Open Location…", "l") { self.active?.goToFolder() }
         add(file, "New Folder…", "n", [.command, .shift]) { self.active?.newFolder() }
         add(file, "New Folder with Selection…", "n", [.command, .control]) { self.active?.newFolder(withSelection: true) }
         add(file, "Rename…") { self.active?.rename() }
@@ -194,6 +214,8 @@ import Combine
         add(file, "Download Now") { if let urls = self.active?.active.selected { CloudLocations.download(urls) } }
         add(file, "Remove Download…") { if let urls = self.active?.active.selected { CloudLocations.evict(urls) } }
         add(file, "Eject", "e") { self.active?.eject() }
+        add(file, "Close Window", "w", [.command, .shift]) { NSApp.keyWindow?.performClose(nil) }
+        add(file, "Reopen Last Closed Tab", "t", [.command, .shift]) { self.reopenClosed() }
         add(file, "Close", "w") { if let w = self.active, NSApp.keyWindow === w.window, w.active.tabs.count > 1 { w.active.closeTab(w.active.activeTab) } else { NSApp.keyWindow?.performClose(nil) } }
         let edit = menu("Edit")
         add(edit, "Undo", "z") { FileOperations.shared.undo() }
@@ -214,6 +236,8 @@ import Combine
         add(view, "Show View Options", "j") { self.showSettings() }
         add(view, "Increase Icon Size", "+") { AppPreferences.shared.iconSize = min(160, AppPreferences.shared.iconSize + 8) }
         add(view, "Decrease Icon Size", "-") { AppPreferences.shared.iconSize = max(32, AppPreferences.shared.iconSize - 8) }
+        add(view, "Actual Size", "0") { AppPreferences.shared.iconSize = 64 }
+        add(view, "Reload", "r") { self.active?.active.load(refresh: true) }
         add(view, "Toggle Hidden Files", ".", [.command, .shift]) { AppPreferences.shared.showHidden.toggle() }
         add(view, "Toggle Sidebar", "s", [.command, .option]) { self.active?.sidebarVisible.toggle() }
         add(view, "Toggle Preview", "p", [.command, .shift]) { self.active?.previewVisible.toggle() }
@@ -281,10 +305,13 @@ import Combine
         guard let workspace = active, NSApp.keyWindow === workspace.window else { return event }
         if event.type == .otherMouseUp { if event.buttonNumber == 3 { workspace.paneUnderPointer.history(true); return nil }; if event.buttonNumber == 4 { workspace.paneUnderPointer.history(false); return nil }; return event }
         if event.type == .swipe { if event.deltaX != 0 { workspace.paneUnderPointer.history(event.deltaX > 0); return nil }; return event }
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        // Safari's tab keys. macOS's own Window ▸ Show Next Tab (⌃⇥) only knows window tabs, so catch them here first, even while typing (as Safari does).
+        if event.keyCode == 48, flags == .control || flags == [.control, .shift] { switchTab(flags.contains(.shift) ? -1 : 1); return nil }
+        if flags == [.command, .shift], event.keyCode == 30 || event.keyCode == 33 { switchTab(event.keyCode == 30 ? 1 : -1); return nil } // ] and [ keys
         if let responder = NSApp.keyWindow?.firstResponder, responder is NSTextView || responder is NSTextField {
             return event
         }
-        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let pane = workspace.active
         if event.keyCode == 125 && flags == .command { workspace.open(); return nil }
         if event.keyCode == 126 && flags == .command { pane.navigate(pane.url.deletingLastPathComponent()); return nil }
@@ -324,6 +351,8 @@ struct HelpView: View {
         ("⌘1 – ⌘4", "Icons, List, Columns, Gallery"), ("⌘F", "Search"), ("⌃⌘P", "Quick Open (type > for commands)"),
         ("⇧⌘G", "Go to Folder"), ("⌘[  ⌘]", "Back, Forward"), ("⌃⌥⌘ arrow", "Split the pane"), ("⇧⌘Return", "Zoom the pane"),
         ("⌃⌘[  ⌃⌘]", "Previous, next pane"), ("⌃⇧⌘C  ⌃⇧⌘M", "Copy, move to the other pane"), ("⌘C  ⌘V  ⌥⌘V", "Copy, paste, move here"),
+        ("⌘T  ⇧⌘T  ⌘W  ⇧⌘W", "New tab, reopen closed tab, close tab, close window"), ("⌃Tab  ⌃⇧Tab  ⇧⌘]  ⇧⌘[", "Next, previous tab"),
+        ("⌘L", "Open Location (Go to Folder)"), ("⌘R", "Reload the folder"), ("⌘+  ⌘−  ⌘0", "Bigger, smaller, actual icon size"),
         ("Space", "Quick Look"), ("⌘I", "Get Info"), ("⌘Z", "Undo the last file operation"),
     ]
     var body: some View {

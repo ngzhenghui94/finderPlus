@@ -158,15 +158,19 @@ final class FileOperations: ObservableObject {
     func recover(id: UUID) {
         guard let item = recoveryItems.first(where: { $0.id == id }) else { return }
         Task {
-            if await confirm(title: "Roll back interrupted operation?", detail: item.title + "\n\nOnly unchanged, fingerprint-validated items will be moved. Changed files or occupied paths stop recovery without overwriting anything. Staged data is retained.", action: "Recover") {
-                enqueue(.recover(id), title: "Recover " + item.title)
+            if await confirm(title: "Roll back interrupted operation?", detail: item.title + "\n\nOnly unchanged, fingerprint-validated items will be moved. Changed files or occupied paths stop recovery without overwriting anything. Staged data is retained.", action: "Roll Back") {
+                enqueue(.recover(id), title: "Roll back " + item.title)
             }
         }
+    }
+    // shortcut: matches the English EPERM/EACCES text in stored journal errors; carry an error code if the app gets localized.
+    var blockedByPrivacy: Bool {
+        (recoveryItems.map(\.detail) + problems).contains { $0.contains("Operation not permitted") || $0.contains("don’t have permission") }
     }
     func dismissRecovery(id: UUID) {
         guard let item = recoveryItems.first(where: { $0.id == id }) else { return }
         Task {
-            if await confirm(title: "Keep current files and abandon this recovery?", detail: item.title + "\n\nNo files will be moved or deleted. Hidden staged files and journal evidence remain available for manual recovery. This transaction will no longer participate in Undo or Redo. Use this only after inspecting its current files.", action: "Keep Current Files") {
+            if await confirm(title: "Keep current files and abandon this recovery?", detail: item.title + "\n\nNo files will be moved or deleted. Hidden staged files and journal evidence remain available for manual recovery. This transaction will no longer participate in Undo or Redo. Use this only after inspecting its current files.", action: "Keep As Is") {
                 enqueue(.abandon(id), title: "Keep current files: " + item.title)
             }
         }
@@ -895,15 +899,26 @@ struct OperationsPanel: View {
             }
             if !operations.recoveryItems.isEmpty {
                 GroupBox("Interrupted operations — recovery required") {
+                    Text("Roll Back puts the files back where they started. Keep As Is leaves them where they are now. Either one clears this warning so you can make new changes.")
+                        .font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                     ForEach(operations.recoveryItems) { item in
                         HStack {
                             VStack(alignment: .leading) { Text(item.title).bold(); Text(item.detail).font(.caption).textSelection(.enabled) }
                             Spacer()
-                            Button("Recover…") { operations.recover(id: item.id) }.disabled(operations.isBusy)
-                            Button("Keep Current Files…") { operations.dismissRecovery(id: item.id) }.disabled(operations.isBusy)
+                            Button("Roll Back…") { operations.recover(id: item.id) }.disabled(operations.isBusy)
+                                .help("Move the files back to where they were before this operation started.")
+                            Button("Keep As Is…") { operations.dismissRecovery(id: item.id) }.disabled(operations.isBusy)
+                                .help("Leave the files where they are now and stop tracking this operation.")
                         }.padding(4)
                     }
                 }
+            }
+            if operations.blockedByPrivacy {
+                HStack {
+                    Label("macOS blocked FinderPlus from a protected folder. Turn on Full Disk Access for FinderPlus, reopen it, then try again.", systemImage: "lock.shield")
+                    Spacer()
+                    Button("Open Full Disk Access") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!) }
+                }.padding(8).background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
             }
             if operations.jobs.isEmpty {
                 ContentUnavailableView("No File Operations", systemImage: "arrow.left.arrow.right", description: Text("Copies, moves, renames and other changes appear here with progress, speed and time left."))

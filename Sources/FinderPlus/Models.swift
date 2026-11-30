@@ -354,8 +354,10 @@ struct SavedSearch: Identifiable, Codable {
         let tab = BrowserTab(url: target ?? url, mode: mode)
         tabs.append(tab); activeTab = tab.id; query = ""; savedSearchRoots = nil; filter = ""; selection = []; search.cancel(); load(); changed?()
     }
-    func closeTab(_ id: UUID) {
+    /// `remember`: false when the tab is moving elsewhere rather than closing.
+    func closeTab(_ id: UUID, remember: Bool = true) {
         guard tabs.count > 1 else { return }
+        if remember, let tab = tabs.first(where: { $0.id == id }) { AppDelegate.shared?.rememberClosed(.tab(tab)) }
         tabs.removeAll { $0.id == id }
         if activeTab == id { activeTab = tabs.last!.id; query = ""; savedSearchRoots = nil; filter = ""; selection = []; search.cancel(); load() }
         changed?()

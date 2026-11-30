@@ -1198,7 +1198,7 @@ actor OperationsEngine {
             return
         }
         guard !journal.records.contains(where: { !$0.isFinished }) else {
-            throw OperationFailure.message("Resolve interrupted operations in the Operations panel before making new changes.")
+            throw OperationFailure.message("Finish the interrupted operation at the top of the File Operations window first (Roll Back or Keep As Is), then retry.")
         }
         if case .undo = request {
             guard let index = journal.records.lastIndex(where: { $0.state == "committed" }) else { return }
@@ -1359,7 +1359,8 @@ actor OperationsEngine {
             do { try await rollback(record, finalState: "cancelled") }
             catch {
                 journal.records[record].state = "interrupted"
-                journal.records[record].error = "\(original.localizedDescription) Recovery: \(error.localizedDescription)"
+                let first = original.localizedDescription, rollback = error.localizedDescription
+                journal.records[record].error = rollback == first ? "\(first) Rolling back failed for the same reason." : "\(first) Rolling back also failed: \(rollback)"
                 try? persist()
                 throw OperationFailure.message(journal.records[record].error!)
             }
