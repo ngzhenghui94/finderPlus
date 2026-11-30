@@ -7,7 +7,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/FinderPlus "$APP/Contents/MacOS/FinderPlus"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 swift scripts/MakeIcon.swift "$APP/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$APP"
+# Ad-hoc signatures change every build, which silently voids privacy grants such as Full Disk Access; Developer ID keeps them.
+SIGN_ID=${SIGN_ID:-$(security find-identity -v -p codesigning | awk '/Developer ID Application/ {print $2; exit}')}
+if [ -n "$SIGN_ID" ]; then codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP"
+else codesign --force --sign - "$APP"; fi
 codesign --verify --strict "$APP"
 printf '\nBuilt %s\n' "$APP"
 # Bonjour must let mDNSResponder inspect the signed bundle; a private home directory prevents that.
